@@ -37,20 +37,13 @@ class LocalStiffPermuted(om.ExplicitComponent):
         self.add_output("local_stiff_permuted", shape=(ny - 1, 12, 12))
 
         indices = np.arange(144 * (ny - 1)).reshape((ny - 1, 12, 12))
-        ones = np.ones((12, 12), int)
 
-        # data = np.empty((ny - 1, 12, 12, 12, 12))
-        # for row1 in range(12):
-        #     for col1 in range(12):
-        #         for row2 in range(12):
-        #             for col2 in range(12):
-        #                 data[:, row1, col1, row2, col2] = mtx[row1, row2] * mtx[col2, col1]
-        data = np.einsum("i,jl,mk->ijklm", np.ones(ny - 1), mtx.T, mtx)
-
-        data = data.flatten()
-        rows = np.einsum("ijk,lm->ijklm", indices, ones).flatten()
-        cols = np.einsum("ilm,jk->ijklm", indices, ones).flatten()
-        self.declare_partials("local_stiff_permuted", "local_stiff", val=data, rows=rows, cols=cols)
+        # local_stiff_permuted[i, j, k] = local_stiff[i, l, m] with mtx[l, j] = mtx[m, k] = 1, so each output entry
+        # is equal to a single input entry.
+        inverse_indices = np.argsort(col_indices)
+        rows = indices.flatten()
+        cols = indices[:, inverse_indices, :][:, :, inverse_indices].flatten()
+        self.declare_partials("local_stiff_permuted", "local_stiff", val=1.0, rows=rows, cols=cols)
 
     def compute(self, inputs, outputs):
         outputs["local_stiff_permuted"] = np.einsum("jl,ilm,mk->ijk", mtx.T, inputs["local_stiff"], mtx)

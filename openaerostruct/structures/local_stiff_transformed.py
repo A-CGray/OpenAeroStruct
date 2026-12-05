@@ -2,6 +2,8 @@ import numpy as np
 
 import openmdao.api as om
 
+from openaerostruct.utils.sparse import declare_csc_partials, set_csc_partials
+
 
 class LocalStiffTransformed(om.ExplicitComponent):
     def initialize(self):
@@ -22,8 +24,10 @@ class LocalStiffTransformed(om.ExplicitComponent):
         rows = np.einsum("ijk,lm->ijklm", indices, ones).flatten()
         cols = np.einsum("ilm,jk->ijklm", indices, ones).flatten()
 
-        self.declare_partials("local_stiff_transformed", "transform", rows=rows, cols=cols)
-        self.declare_partials("local_stiff_transformed", "local_stiff_permuted", rows=rows, cols=cols)
+        # These large partials are stored as CSC matrices for fast matrix-vector products
+        shape = (indices.size, indices.size)
+        self.csc_structure = declare_csc_partials(self, "local_stiff_transformed", "transform", rows, cols, shape)
+        declare_csc_partials(self, "local_stiff_transformed", "local_stiff_permuted", rows, cols, shape)
 
     def compute(self, inputs, outputs):
         outputs["local_stiff_transformed"] = np.einsum(
@@ -31,11 +35,19 @@ class LocalStiffTransformed(om.ExplicitComponent):
         )
 
     def compute_partials(self, inputs, partials):
-        partials["local_stiff_transformed", "local_stiff_permuted"] = np.einsum(
-            "ilj,imk->ijklm", inputs["transform"], inputs["transform"]
-        ).flatten()
+        set_csc_partials(
+            partials,
+            "local_stiff_transformed",
+            "local_stiff_permuted",
+            self.csc_structure,
+            np.einsum("ilj,imk->ijklm", inputs["transform"], inputs["transform"]),
+        )
 
-        partials["local_stiff_transformed", "transform"] = (
+        set_csc_partials(
+            partials,
+            "local_stiff_transformed",
+            "transform",
+            self.csc_structure,
             np.einsum("ilj,ilp,kq->ijkpq", inputs["transform"], inputs["local_stiff_permuted"], np.eye(12))
-            + np.einsum("jq,ipm,imk->ijkpq", np.eye(12), inputs["local_stiff_permuted"], inputs["transform"])
-        ).flatten()
+            + np.einsum("jq,ipm,imk->ijkpq", np.eye(12), inputs["local_stiff_permuted"], inputs["transform"]),
+        )
