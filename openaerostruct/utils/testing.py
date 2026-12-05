@@ -124,6 +124,52 @@ def run_test(
     return prob
 
 
+def check_partials_at_inputs(comp, input_values, atol=1e-10, rtol=1e-10, method="cs", default_value_func=None):
+    """
+    Run check_partials on a single component after setting its inputs to the given values.
+
+    The component's analytic partials are compared against complex-step (by default), so the component's compute
+    method must be complex-safe.
+
+    Parameters
+    ----------
+    comp : openmdao.api.ExplicitComponent
+        The component to check.
+    input_values : dict
+        Map from input name (relative to the component) to the value to set before running the model.
+    atol : float
+        Absolute tolerance passed to assert_check_partials.
+    rtol : float
+        Relative tolerance passed to assert_check_partials.
+    method : str
+        Approximation method used by check_partials, "cs" or "fd".
+    default_value_func : callable or None
+        If given, every input not in input_values is set to default_value_func(shape).
+
+    Returns
+    -------
+    data : dict
+        The check_partials output, in case the caller wants to make further assertions.
+    """
+    prob = om.Problem(reports=False)
+    prob.model.add_subsystem("comp", comp)
+    prob.setup(force_alloc_complex=method == "cs")
+    prob.final_setup()
+    if default_value_func is not None:
+        input_meta = comp.list_inputs(out_stream=None, shape=True, return_format="dict")
+        for name, meta in input_meta.items():
+            if name not in input_values:
+                prob.set_val(f"comp.{name}", default_value_func(meta["shape"]))
+    for name, value in input_values.items():
+        prob.set_val(f"comp.{name}", value)
+    prob.run_model()
+
+    step = 1e-40 if method == "cs" else 1e-7
+    data = prob.check_partials(compact_print=True, method=method, step=step, out_stream=None)
+    assert_check_partials(data, atol=atol, rtol=rtol)
+    return data
+
+
 def get_default_surfaces():
     # Create a dictionary to store options about the mesh
     mesh_dict = {"num_y": 7, "num_x": 2, "wing_type": "CRM", "symmetry": True, "num_twist_cp": 5}
