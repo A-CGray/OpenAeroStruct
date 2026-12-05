@@ -3,6 +3,15 @@ import numpy as np
 import openmdao.api as om
 
 
+def _get_vortex_mesh_rows(nx, ny_out, components):
+    """
+    Get the flattened indices of the reflected (ground-plane) half of a vortex mesh of shape (2 * nx, ny_out, 3), for
+    the given xyz components.
+    """
+    vor_indices = np.arange(2 * nx * ny_out * 3).reshape((2 * nx, ny_out, 3))
+    return vor_indices[nx:, :, components].flatten()
+
+
 class VortexMesh(om.ExplicitComponent):
     """
     Compute the vortex mesh based on the deformed aerodynamic mesh.
@@ -68,8 +77,12 @@ class VortexMesh(om.ExplicitComponent):
                 left_wing = abs(surface["mesh"][0, 0, 1]) > abs(surface["mesh"][0, -1, 1])
                 if ground_effect:
                     self.add_output(vortex_mesh_name, shape=(2 * nx, ny * 2 - 1, 3), units="m")
-                    # these are cheaper to just do with CS
-                    self.declare_partials(vortex_mesh_name, ["alpha", "height_agl"], method="cs")
+                    # Only the x and z coordinates of the reflected half of the vortex mesh depend on alpha and the
+                    # height above the ground (the ground plane normal has no y component).
+                    ground_rows = _get_vortex_mesh_rows(nx, 2 * ny - 1, [0, 2])
+                    ground_cols = np.zeros_like(ground_rows)
+                    self.declare_partials(vortex_mesh_name, "alpha", rows=ground_rows, cols=ground_cols)
+                    self.declare_partials(vortex_mesh_name, "height_agl", rows=ground_rows, cols=ground_cols)
                     mesh_indices = np.arange(nx * ny * 3).reshape((nx, ny, 3))
                     vor_indices = np.arange(2 * nx * (2 * ny - 1) * 3).reshape((2 * nx, (2 * ny - 1), 3))
                     if not left_wing:
@@ -214,28 +227,14 @@ class VortexMesh(om.ExplicitComponent):
             ny = surface["mesh"].shape[1]
             name = surface["name"]
             ground_effect = surface.get("groundplane", False)
-            left_wing = abs(surface["mesh"][0, 0, 1]) > abs(surface["mesh"][0, -1, 1])
 
             mesh_name = "{}_def_mesh".format(name)
             vortex_mesh_name = "{}_vortex_mesh".format(name)
             if not ground_effect:
                 if surface["symmetry"]:
-                    mesh = np.zeros((nx, ny * 2 - 1, 3), dtype=type(inputs[mesh_name][0, 0, 0]))
-                    # Check if the wing is a left or right wing.
-                    # Regardless, the "y" node ordering must always go from left to right
-                    # for the aic matrix procedure to work correctly
-                    if left_wing:
-                        mesh[:, :ny, :] = inputs[mesh_name]
-                        # indices are numbered from tip to centerline
-                        #  reflection is all but midpoint in rev order
-                        mesh[:, ny:, :] = inputs[mesh_name][:, :-1, :][:, ::-1, :]
-                        mesh[:, ny:, 1] *= -1.0
-                    else:
-                        mesh[:, ny - 1 :, :] = inputs[mesh_name]
-                        # indices are numbered from centerline to tip
-                        #  reflection is all points in rev order
-                        mesh[:, : ny - 1, :] = inputs[mesh_name][:, 1:, :][:, ::-1, :]
-                        mesh[:, : ny - 1, 1] *= -1.0
+                    # Regardless of whether this is a left or right wing, the "y" node ordering must always go from
+                    # left to right for the aic matrix procedure to work correctly
+                    mesh = self._get_symmetric_mesh(surface, inputs[mesh_name])
                 else:
                     mesh = inputs[mesh_name]
 
@@ -246,19 +245,7 @@ class VortexMesh(om.ExplicitComponent):
             else:
                 # symmetric in y plus ground plane using the first dimension
                 mesh = np.zeros((2 * nx, ny * 2 - 1, 3), dtype=type(inputs[mesh_name][0, 0, 0]))
-
-                if left_wing:
-                    mesh[:nx, :ny, :] = inputs[mesh_name]
-                    # indices are numbered from tip to centerline
-                    #  reflection is all but midpoint in rev order
-                    mesh[:nx, ny:, :] = inputs[mesh_name][:, :-1, :][:, ::-1, :]
-                    mesh[:nx, ny:, 1] *= -1.0
-                else:
-                    mesh[:nx, ny - 1 :, :] = inputs[mesh_name]
-                    # indices are numbered from centerline to tip
-                    #  reflection is all points in rev order
-                    mesh[:nx, : ny - 1, :] = inputs[mesh_name][:, 1:, :][:, ::-1, :]
-                    mesh[:nx, : ny - 1, 1] *= -1.0
+                mesh[:nx] = self._get_symmetric_mesh(surface, inputs[mesh_name])
 
                 alpha = inputs["alpha"][0]
                 plane_normal = np.array([np.sin(alpha), 0.0, -np.cos(alpha)]).reshape((1, 1, 3))
@@ -360,3 +347,44 @@ class VortexMesh(om.ExplicitComponent):
                 )
 
                 J[vortex_mesh_name, mesh_name] = data
+
+                # The reflected mesh is R = M - 2 * (M . n - h) * n, where M is the mirrored (symmetric) mesh,
+                # n = [sin(alpha), 0, -cos(alpha)] is the ground plane normal and h is the height above the ground.
+                # The vortex mesh is then a fixed linear combination of the points of R.
+                sym_mesh = self._get_symmetric_mesh(surface, inputs[mesh_name])
+                alpha = inputs["alpha"][0]
+                height = inputs["height_agl"][0]
+                normal = np.array([np.sin(alpha), 0.0, -np.cos(alpha)])
+                dnormal_dalpha = np.array([np.cos(alpha), 0.0, np.sin(alpha)])
+
+                dist = sym_mesh @ normal - height
+                dreflected_dalpha = -2.0 * (
+                    (sym_mesh @ dnormal_dalpha)[:, :, np.newaxis] * normal + dist[:, :, np.newaxis] * dnormal_dalpha
+                )
+                dvortex_dalpha = np.empty_like(dreflected_dalpha)
+                dvortex_dalpha[:-1] = 0.75 * dreflected_dalpha[:-1] + 0.25 * dreflected_dalpha[1:]
+                dvortex_dalpha[-1] = dreflected_dalpha[-1]
+                J[vortex_mesh_name, "alpha"] = dvortex_dalpha[:, :, [0, 2]].flatten()
+
+                # dR/dh = 2 * n for every point, and the vortex mesh weights sum to one
+                J[vortex_mesh_name, "height_agl"] = np.tile(2.0 * normal[[0, 2]], nx * (2 * ny - 1))
+
+    def _get_symmetric_mesh(self, surface, def_mesh):
+        """
+        Mirror a symmetric half-mesh across the y=0 plane to create the full mesh, ordered from left to right.
+        """
+        nx = def_mesh.shape[0]
+        ny = def_mesh.shape[1]
+        left_wing = abs(surface["mesh"][0, 0, 1]) > abs(surface["mesh"][0, -1, 1])
+        mesh = np.zeros((nx, ny * 2 - 1, 3), dtype=def_mesh.dtype)
+        if left_wing:
+            # indices are numbered from tip to centerline, the reflection is all but the midpoint in reverse order
+            mesh[:, :ny, :] = def_mesh
+            mesh[:, ny:, :] = def_mesh[:, :-1, :][:, ::-1, :]
+            mesh[:, ny:, 1] *= -1.0
+        else:
+            # indices are numbered from centerline to tip, the reflection is all points in reverse order
+            mesh[:, ny - 1 :, :] = def_mesh
+            mesh[:, : ny - 1, :] = def_mesh[:, 1:, :][:, ::-1, :]
+            mesh[:, : ny - 1, 1] *= -1.0
+        return mesh
