@@ -5,6 +5,9 @@ from hypothesis import given, settings, strategies as st
 import openmdao.api as om
 from openmdao.utils.assert_utils import assert_check_partials
 
+from unittest import mock
+
+from openaerostruct.aerodynamics import eval_mtx
 from openaerostruct.aerodynamics.eval_mtx import EvalVelMtx
 from openaerostruct.utils.testing import (
     check_partials_at_inputs,
@@ -91,6 +94,34 @@ class TestAnalyticPartials(unittest.TestCase):
 
         comp = EvalVelMtx(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name")
         check_partials_at_inputs(comp, input_values, atol=1e-9, rtol=1e-8)
+
+    @settings(max_examples=5, deadline=None)
+    @given(
+        seed=st.integers(min_value=0, max_value=2**32 - 1),
+        is_ground_effect=st.booleans(),
+        is_right_wing=st.booleans(),
+    )
+    def test_partials_match_cs_without_sparse_subjacs(self, seed, is_ground_effect, is_right_wing):
+        """
+        Given an OpenMDAO version without scipy sparse subjacobians, so that the vectors partials are declared with
+        rows and cols,
+        when the partials of EvalVelMtx are checked against complex-step,
+        then they match for symmetric (left or right, with or without ground effect) and non-symmetric surfaces.
+        """
+        surfaces = get_ground_effect_surfaces() if is_ground_effect else get_default_surfaces()
+        if is_right_wing:
+            for surface in surfaces:
+                surface["mesh"] = surface["mesh"][:, ::-1, :]
+                surface["mesh"][:, :, 1] *= -1.0
+
+        rng = np.random.default_rng(seed)
+        input_values = {"alpha": 3.0}
+        for surface in surfaces:
+            input_values[f"{surface['name']}_test_name_vectors"] = _get_vectors(surface, rng)
+
+        with mock.patch.object(eval_mtx, "IS_SPARSE_SUBJAC_SUPPORTED", False):
+            comp = EvalVelMtx(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name")
+            check_partials_at_inputs(comp, input_values, atol=1e-9, rtol=1e-8)
 
 
 class GroundEffectTest(unittest.TestCase):

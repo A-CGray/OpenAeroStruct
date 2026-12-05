@@ -1,6 +1,16 @@
 import numpy as np
 
 import openmdao.api as om
+from scipy.sparse import csc_matrix
+
+try:
+    # OpenMDAO 3.41 added subjacs stored as scipy sparse matrices, whose matrix-vector products are much faster than
+    # those of subjacs declared with rows and cols.
+    from openmdao.jacobians.subjac import CSCSubjac  # noqa: F401
+
+    IS_SPARSE_SUBJAC_SUPPORTED = True
+except ImportError:
+    IS_SPARSE_SUBJAC_SUPPORTED = False
 
 
 tol = 1e-10
@@ -452,7 +462,8 @@ class EvalVelMtx(om.ExplicitComponent):
         self.add_input("alpha", val=1.0, units="deg", tags=["mphys_input"])
 
         self.surface_indices_repeated = dict()
-        self.surface_indices_kept = dict()
+        self.vel_mtx_jac_entry_indices = dict()
+        self.vel_mtx_jac_csc_structure = dict()
 
         for surface in surfaces:
             mesh = surface["mesh"]
@@ -570,9 +581,11 @@ class EvalVelMtx(om.ExplicitComponent):
                     duplicate_jac_entry_idx_set_2.copy(),
                 ]
 
-                self.surface_indices_kept[name] = np.setdiff1d(np.arange(cols.size), duplicate_jac_entry_idx_set_2)
-                cols = np.delete(cols, duplicate_jac_entry_idx_set_2)
-                rows = np.delete(rows, duplicate_jac_entry_idx_set_2)
+                is_kept = np.ones(cols.size, dtype=bool)
+                is_kept[duplicate_jac_entry_idx_set_2] = False
+                entry_indices = np.flatnonzero(is_kept)
+                cols = cols[is_kept]
+                rows = rows[is_kept]
 
                 # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
                 right_wing = abs(surface["mesh"][0, 0, 1]) < abs(surface["mesh"][0, -1, 1])
@@ -580,10 +593,27 @@ class EvalVelMtx(om.ExplicitComponent):
                     flipped_vel_mtx_indices = vel_mtx_indices[:, :, ::-1, :]
                     flipped_rows = flipped_vel_mtx_indices.flatten()[rows]
                     rows = flipped_rows
+            else:
+                entry_indices = np.arange(cols.size)
 
             self.add_output(vel_mtx_name, shape=(num_eval_points, nx - 1, ny - 1, 3), units="1/m")
 
-            self.declare_partials(vel_mtx_name, vectors_name, rows=rows, cols=cols)
+            if IS_SPARSE_SUBJAC_SUPPORTED:
+                # Store the Jacobian as a CSC matrix, sorting the entries by column then row. entry_indices maps the
+                # derivatives assembled in compute_partials to the CSC data array.
+                jac_shape = (vel_mtx_indices.size, vectors_indices.size)
+                order = np.lexsort((rows, cols))
+                entry_indices = entry_indices[order]
+                rows = rows[order]
+                cols = cols[order]
+                indptr = np.zeros(jac_shape[1] + 1, dtype=int)
+                np.cumsum(np.bincount(cols, minlength=jac_shape[1]), out=indptr[1:])
+                jac = csc_matrix((np.ones(rows.size), rows, indptr), shape=jac_shape)
+                self.vel_mtx_jac_csc_structure[name] = (jac.indices, jac.indptr, jac_shape)
+                self.declare_partials(vel_mtx_name, vectors_name, val=jac)
+            else:
+                self.declare_partials(vel_mtx_name, vectors_name, rows=rows, cols=cols)
+            self.vel_mtx_jac_entry_indices[name] = entry_indices
 
             # alpha only affects the direction of the semi-infinite trailing vortices, which only contribute to the
             # last chordwise row of panels
@@ -619,12 +649,10 @@ class EvalVelMtx(om.ExplicitComponent):
                 surfaces_to_compute = [inputs[vectors_name]]
                 vortex_mults = [1.0]
 
-            vel_mtx = 0.0
-            for surface_to_compute, vortex_mult in zip(surfaces_to_compute, vortex_mults):
-                rings = _compute_ring_velocities(surface_to_compute, u)
-                if vortex_mult != 1.0:
-                    rings *= vortex_mult
-                vel_mtx = vel_mtx + rings
+            vel_mtx = sum(
+                vortex_mult * _compute_ring_velocities(surface_to_compute, u)
+                for surface_to_compute, vortex_mult in zip(surfaces_to_compute, vortex_mults)
+            )
 
             # If the surface is symmetric, add the contribution of the mirrored panels to the real ones.
             if surface["symmetry"]:
@@ -666,7 +694,9 @@ class EvalVelMtx(om.ExplicitComponent):
                 vortex_mults = [1.0]
 
             assembled_derivs = []
-            dvel_mtx_dalpha = 0.0
+            num_eval_points = inputs[vectors_name].shape[0]
+            num_trailing_vortices = inputs[vectors_name].shape[2] - 1
+            dvel_mtx_dalpha = np.zeros((num_eval_points, num_trailing_vortices, 3))
 
             for surface_to_compute, vortex_mult in zip(surfaces_to_compute, vortex_mults):
                 derivs = _compute_ring_jacobians(surface_to_compute, u)
@@ -678,14 +708,10 @@ class EvalVelMtx(om.ExplicitComponent):
                 trailing_n = _compute_norm(trailing_r)
                 dres = _compute_semi_infinite_vortex_u_deriv(u, trailing_r, trailing_n, u_deriv)
                 dres = vortex_mult * (dres[:, :-1] - dres[:, 1:])
-                if surface["symmetry"]:
-                    dvel_mtx_dalpha = dvel_mtx_dalpha + dres[:, : ny - 1, :] + dres[:, ny - 1 :, :][:, ::-1, :]
-                else:
-                    dvel_mtx_dalpha = dvel_mtx_dalpha + dres
+                dvel_mtx_dalpha += dres
 
                 if surface["symmetry"]:
                     # The Jacobian entries are ordered by node (A, B, C, D), then by the real and mirrored halves.
-                    num_eval_points = derivs.shape[1]
                     derivs = derivs.reshape((4, num_eval_points, nx - 1, 2, ny - 1, 3, 3)).transpose(
                         (0, 3, 1, 2, 4, 5, 6)
                     )
@@ -697,10 +723,16 @@ class EvalVelMtx(om.ExplicitComponent):
                 # now, combine the duplicate entries and delete the repeated ones
                 first_repeated_index, second_repeated_index = self.surface_indices_repeated[name]
                 assembled_derivs[first_repeated_index] += assembled_derivs[second_repeated_index]
-                assembled_derivs = assembled_derivs[self.surface_indices_kept[name]]
-            partials[vel_mtx_name, vectors_name] = assembled_derivs
+            jac_data = assembled_derivs[self.vel_mtx_jac_entry_indices[name]]
+            if IS_SPARSE_SUBJAC_SUPPORTED:
+                indices, indptr, jac_shape = self.vel_mtx_jac_csc_structure[name]
+                partials[vel_mtx_name, vectors_name] = csc_matrix((jac_data, indices, indptr), shape=jac_shape)
+            else:
+                partials[vel_mtx_name, vectors_name] = jac_data
 
             if surface["symmetry"]:
+                dvel_mtx_dalpha = dvel_mtx_dalpha[:, : ny - 1, :] + dvel_mtx_dalpha[:, ny - 1 :, :][:, ::-1, :]
+
                 # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
                 right_wing = abs(surface["mesh"][0, 0, 1]) < abs(surface["mesh"][0, -1, 1])
                 if right_wing:
