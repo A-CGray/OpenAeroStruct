@@ -900,6 +900,9 @@ class _EvalVelMtxBase(om.ExplicitComponent):
             if _is_right_wing(surface):
                 dvel_mtx_dalpha = dvel_mtx_dalpha[:, ::-1, :]
 
+        if len(ring_jacobians) == 1:
+            # Avoid copying the (large) ring Jacobians when there is no ground-plane image
+            return ring_jacobians[0][np.newaxis], dvel_mtx_dalpha
         return np.stack(ring_jacobians), dvel_mtx_dalpha
 
 
@@ -1152,6 +1155,32 @@ def _get_surface_panel_offsets(surfaces):
     return offsets, system_size
 
 
+def _contract_velocity_components(ring_jacobians, normals):
+    """
+    Contract ring Jacobians with the normals at their evaluation points over the velocity components.
+
+    This is np.einsum("svexyab,ea->svexyb", ring_jacobians, normals), written as explicit multiply-adds because they are
+    several times faster.
+
+    Parameters
+    ----------
+    ring_jacobians : numpy array[num_surfaces_to_compute, 4, num_eval_points, nx - 1, ny_actual - 1, 3, 3]
+        Ring Jacobians, see _get_ring_jacobian_index_grids.
+    normals : numpy array[num_eval_points, 3]
+        Normals at the evaluation points.
+
+    Returns
+    -------
+    numpy array[num_surfaces_to_compute, 4, num_eval_points, nx - 1, ny_actual - 1, 3]
+        The contracted ring Jacobians.
+    """
+    weights = normals[np.newaxis, np.newaxis, :, np.newaxis, np.newaxis, :, np.newaxis]
+    contracted = ring_jacobians[..., 0, :] * weights[..., 0, :]
+    for aa in range(1, 3):
+        contracted += ring_jacobians[..., aa, :] * weights[..., aa, :]
+    return contracted
+
+
 class VLMMtxRHSFromMesh(_EvalVelMtxBase):
     """
     Computes the VLM AIC matrix and right-hand side directly from the vortex meshes, the collocation points and the
@@ -1299,7 +1328,7 @@ class VLMMtxRHSFromMesh(_EvalVelMtxBase):
             ring_jacobians, dvel_mtx_dalpha = self._compute_vel_mtx_partials(surface, vectors, alpha)
 
             # Contract the ring Jacobians with the normals of the evaluation points over the velocity components
-            ring_jacobians = np.einsum("svexyab,ea->svexyb", ring_jacobians, normals)
+            ring_jacobians = _contract_velocity_components(ring_jacobians, normals)
             self._set_ring_partials(partials, "mtx", ring_jacobians, wrt=name + "_vortex_mesh")
             coll_pts_ring_jacobians.append(ring_jacobians.ravel())
             dmtx_dalpha.append(np.einsum("epa,ea->ep", dvel_mtx_dalpha, normals).ravel())
