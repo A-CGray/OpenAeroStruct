@@ -92,11 +92,11 @@ def _compute_finite_vortex(r1, n1, r2, n2):
 
     Returns
     -------
-    numpy array[..., 3]
-        The induced velocities.
+    tuple of numpy array
+        Components of the induced velocities.
     """
     cross, f, _, _ = _compute_finite_vortex_terms(r1, n1, r2, n2)
-    return np.stack([f * cross[0], f * cross[1], f * cross[2]], axis=-1)
+    return (f * cross[0], f * cross[1], f * cross[2])
 
 
 def _compute_finite_vortex_jacobians(r1, n1, r2, n2):
@@ -173,13 +173,13 @@ def _compute_semi_infinite_vortex(u, r, n):
 
     Returns
     -------
-    numpy array[..., 3]
-        The induced velocities.
+    tuple of numpy array
+        Components of the induced velocities.
     """
     u_x_r = _compute_cross_components(u, r)
     u_d_r = u[0] * r[0] + u[1] * r[1] + u[2] * r[2]
     g = 1.0 / (n * (n - u_d_r) * FOUR_PI)
-    return np.stack([g * u_x_r[0], g * u_x_r[1], g * u_x_r[2]], axis=-1)
+    return (g * u_x_r[0], g * u_x_r[1], g * u_x_r[2])
 
 
 def _compute_semi_infinite_vortex_jacobian(u, r, n):
@@ -290,7 +290,7 @@ def _slice_components(r, index):
     return tuple(comp[index] for comp in r)
 
 
-def _compute_ring_velocities(vectors, u):
+def _compute_ring_velocities(r, u):
     """
     Compute the velocity induced at the evaluation points by each unit-strength vortex ring of a lattice.
 
@@ -302,17 +302,16 @@ def _compute_ring_velocities(vectors, u):
 
     Parameters
     ----------
-    vectors : numpy array[num_eval_points, nx, ny, 3]
-        Vectors from the lattice nodes to the evaluation points.
+    r : tuple of numpy array[num_eval_points, nx, ny]
+        Components of the vectors from the lattice nodes to the evaluation points.
     u : tuple of float
         Direction of the trailing semi-infinite vortices.
 
     Returns
     -------
-    numpy array[num_eval_points, nx - 1, ny - 1, 3]
-        Velocity induced by each ring.
+    tuple of numpy array[num_eval_points, nx - 1, ny - 1]
+        Components of the velocity induced by each ring.
     """
-    r = _split_components(vectors)
     n = _compute_norm(r)
 
     span_vel = _compute_finite_vortex(
@@ -329,14 +328,17 @@ def _compute_ring_velocities(vectors, u):
     )
     trailing_vel = _compute_semi_infinite_vortex(u, _slice_components(r, (slice(None), -1)), n[:, -1])
 
-    rings = chord_vel[:, :, :-1] - chord_vel[:, :, 1:]
-    rings += span_vel
-    rings[:, :-1] -= span_vel[:, 1:]
-    rings[:, -1] += trailing_vel[:, :-1] - trailing_vel[:, 1:]
-    return rings
+    rings = []
+    for ii in range(3):
+        ring = chord_vel[ii][:, :, :-1] - chord_vel[ii][:, :, 1:]
+        ring += span_vel[ii]
+        ring[:, :-1] -= span_vel[ii][:, 1:]
+        ring[:, -1] += trailing_vel[ii][:, :-1] - trailing_vel[ii][:, 1:]
+        rings.append(ring)
+    return tuple(rings)
 
 
-def _compute_ring_jacobians(vectors, u):
+def _compute_ring_jacobians(r, u):
     """
     Compute the Jacobians of the velocity induced by each unit-strength vortex ring with respect to its four nodes.
 
@@ -344,8 +346,8 @@ def _compute_ring_jacobians(vectors, u):
 
     Parameters
     ----------
-    vectors : numpy array[num_eval_points, nx, ny, 3]
-        Vectors from the lattice nodes to the evaluation points.
+    r : tuple of numpy array[num_eval_points, nx, ny]
+        Components of the vectors from the lattice nodes to the evaluation points.
     u : tuple of float
         Direction of the trailing semi-infinite vortices.
 
@@ -354,7 +356,6 @@ def _compute_ring_jacobians(vectors, u):
     numpy array[4, num_eval_points, nx - 1, ny - 1, 3, 3]
         Jacobians of the ring velocities with respect to the vectors at nodes A, B, C and D.
     """
-    r = _split_components(vectors)
     n = _compute_norm(r)
 
     span_jac1, span_jac2 = _compute_finite_vortex_jacobians(
@@ -561,7 +562,7 @@ class _EvalVelMtxBase(om.ExplicitComponent):
                 jac_data *= sign
             partials[of, wrt] = csc_matrix((jac_data, indices, indptr), shape=shape)
 
-    def _compute_vel_mtx(self, surface, vectors, alpha):
+    def _compute_vel_mtx(self, surface, r, alpha):
         """
         Compute the vel_mtx of a surface.
 
@@ -569,8 +570,8 @@ class _EvalVelMtxBase(om.ExplicitComponent):
         ----------
         surface : dict
             Surface dictionary.
-        vectors : numpy array[num_eval_points, nx_actual, ny_actual, 3]
-            Vectors from the vortex mesh nodes to the evaluation points.
+        r : tuple of numpy array[num_eval_points, nx_actual, ny_actual]
+            Components of the vectors from the vortex mesh nodes to the evaluation points.
         alpha : float
             Angle of attack in degrees.
 
@@ -585,21 +586,22 @@ class _EvalVelMtxBase(om.ExplicitComponent):
         # Here, we compute the AIC terms from the four filaments that make up a ring around each panel. Thus, we are
         # using vortex rings to construct the AIC matrix. Later, we will convert these to horseshoe vortices to compute
         # the panel forces. With ground effect, the image of the surface in the ground plane has opposite circulation.
-        vel_mtx = _compute_ring_velocities(vectors[:, :nx], u)
+        rings = _compute_ring_velocities(_slice_components(r, (slice(None), slice(None, nx))), u)
         if surface.get("groundplane", False):
-            vel_mtx -= _compute_ring_velocities(vectors[:, nx:], u)
+            image_rings = _compute_ring_velocities(_slice_components(r, (slice(None), slice(nx, None))), u)
+            rings = tuple(ring - image_ring for ring, image_ring in zip(rings, image_rings))
 
         # If the surface is symmetric, add the contribution of the mirrored panels to the real ones.
         if surface["symmetry"]:
-            vel_mtx = vel_mtx[:, :, : ny - 1, :] + vel_mtx[:, :, ny - 1 :, :][:, :, ::-1, :]
+            rings = tuple(ring[:, :, : ny - 1] + ring[:, :, ny - 1 :][:, :, ::-1] for ring in rings)
 
             # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
             if _is_right_wing(surface):
-                vel_mtx = vel_mtx[:, :, ::-1, :]
+                rings = tuple(ring[:, :, ::-1] for ring in rings)
 
-        return vel_mtx
+        return np.stack(rings, axis=-1)
 
-    def _compute_vel_mtx_partials(self, surface, vectors, alpha):
+    def _compute_vel_mtx_partials(self, surface, r, alpha):
         """
         Compute the ring Jacobian entries and the alpha derivatives of the vel_mtx of a surface.
 
@@ -607,8 +609,8 @@ class _EvalVelMtxBase(om.ExplicitComponent):
         ----------
         surface : dict
             Surface dictionary.
-        vectors : numpy array[num_eval_points, nx_actual, ny_actual, 3]
-            Vectors from the vortex mesh nodes to the evaluation points.
+        r : tuple of numpy array[num_eval_points, nx_actual, ny_actual]
+            Components of the vectors from the vortex mesh nodes to the evaluation points.
         alpha : float
             Angle of attack in degrees.
 
@@ -628,14 +630,17 @@ class _EvalVelMtxBase(om.ExplicitComponent):
 
         if surface.get("groundplane", False):
             # The image of the surface in the ground plane has opposite circulation
-            surfaces_to_compute = [vectors[:, :nx], vectors[:, nx:]]
+            surfaces_to_compute = [
+                _slice_components(r, (slice(None), slice(None, nx))),
+                _slice_components(r, (slice(None), slice(nx, None))),
+            ]
             vortex_mults = [1.0, -1.0]
         else:
-            surfaces_to_compute = [vectors]
+            surfaces_to_compute = [r]
             vortex_mults = [1.0]
 
         ring_jacobians = []
-        dvel_mtx_dalpha = np.zeros((vectors.shape[0], vectors.shape[2] - 1, 3))
+        dvel_mtx_dalpha = np.zeros((r[0].shape[0], r[0].shape[2] - 1, 3))
         for surface_to_compute, vortex_mult in zip(surfaces_to_compute, vortex_mults):
             derivs = _compute_ring_jacobians(surface_to_compute, u)
             if vortex_mult != 1.0:
@@ -643,7 +648,7 @@ class _EvalVelMtxBase(om.ExplicitComponent):
             ring_jacobians.append(derivs.ravel())
 
             # The semi-infinite trailing vortices are the only terms that depend on alpha
-            trailing_r = _split_components(surface_to_compute[:, -1])
+            trailing_r = _slice_components(surface_to_compute, (slice(None), -1))
             trailing_n = _compute_norm(trailing_r)
             dres = _compute_semi_infinite_vortex_u_deriv(u, trailing_r, trailing_n, u_deriv)
             dvel_mtx_dalpha += vortex_mult * (dres[:, :-1] - dres[:, 1:])
@@ -752,7 +757,7 @@ class EvalVelMtx(_EvalVelMtxBase):
             name = surface["name"]
             vectors_name = "{}_{}_vectors".format(name, eval_name)
             vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
-            outputs[vel_mtx_name] = self._compute_vel_mtx(surface, inputs[vectors_name], alpha)
+            outputs[vel_mtx_name] = self._compute_vel_mtx(surface, _split_components(inputs[vectors_name]), alpha)
 
     def compute_partials(self, inputs, partials):
         eval_name = self.options["eval_name"]
@@ -762,7 +767,9 @@ class EvalVelMtx(_EvalVelMtxBase):
             name = surface["name"]
             vectors_name = "{}_{}_vectors".format(name, eval_name)
             vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
-            ring_jacobians, dvel_mtx_dalpha = self._compute_vel_mtx_partials(surface, inputs[vectors_name], alpha)
+            ring_jacobians, dvel_mtx_dalpha = self._compute_vel_mtx_partials(
+                surface, _split_components(inputs[vectors_name]), alpha
+            )
             self._set_ring_partials(partials, vel_mtx_name, ring_jacobians)
             partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha
 
@@ -832,11 +839,11 @@ class EvalVelMtxFromMesh(_EvalVelMtxBase):
 
     def _compute_vectors(self, inputs, surface):
         """
-        Compute the vectors from the vortex mesh nodes of a surface to the evaluation points.
+        Compute the components of the vectors from the vortex mesh nodes of a surface to the evaluation points.
         """
         eval_points = inputs[self.options["eval_name"]]
         mesh = inputs[surface["name"] + "_vortex_mesh"]
-        return eval_points[:, np.newaxis, np.newaxis, :] - mesh[np.newaxis, :, :, :]
+        return tuple(eval_points[:, np.newaxis, np.newaxis, ii] - mesh[np.newaxis, :, :, ii] for ii in range(3))
 
     def compute(self, inputs, outputs):
         eval_name = self.options["eval_name"]
