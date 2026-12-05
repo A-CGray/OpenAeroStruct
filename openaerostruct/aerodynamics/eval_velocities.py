@@ -2,6 +2,8 @@ import numpy as np
 
 import openmdao.api as om
 
+from openaerostruct.utils.sparse import declare_csc_partials, set_csc_partials
+
 
 class EvalVelocities(om.ExplicitComponent):
     """
@@ -64,15 +66,10 @@ class EvalVelocities(om.ExplicitComponent):
         self.add_output(velocities_name, shape=(num_eval_points, 3), units="m/s")
 
         # Set up indices to create the sparsity pattern for the derivatives.
-        circulations_indices = np.arange(system_size)
         velocities_indices = np.arange(num_eval_points * 3).reshape((num_eval_points, 3))
 
-        self.declare_partials(
-            velocities_name,
-            "circulations",
-            rows=np.einsum("ik,j->ijk", velocities_indices, np.ones(system_size, int)).flatten(),
-            cols=np.einsum("ik,j->ijk", np.ones((num_eval_points, 3), int), circulations_indices).flatten(),
-        )
+        # Every velocity depends on every circulation, so these partials are dense
+        self.declare_partials(velocities_name, "circulations")
 
         # These derivatives are linear and don't change so we set the val here
         self.declare_partials(
@@ -88,6 +85,7 @@ class EvalVelocities(om.ExplicitComponent):
         # dimensional nature of the vel_mtx.
         ind_1 = 0
         ind_2 = 0
+        self.csc_structures = dict()
         for surface in surfaces:
             mesh = surface["mesh"]
             nx = mesh.shape[0]
@@ -103,11 +101,14 @@ class EvalVelocities(om.ExplicitComponent):
 
             vel_mtx_indices = np.arange(num_eval_points * num * 3).reshape((num_eval_points, num, 3))
 
-            self.declare_partials(
+            # These large partials are stored as a CSC matrix for fast matrix-vector products
+            self.csc_structures[vel_mtx_name] = declare_csc_partials(
+                self,
                 velocities_name,
                 vel_mtx_name,
                 rows=np.einsum("ik,j->ijk", velocities_indices, np.ones(num, int)).flatten(),
                 cols=vel_mtx_indices.flatten(),
+                shape=(velocities_indices.size, vel_mtx_indices.size),
             )
 
             ind_1 += num
@@ -170,14 +171,18 @@ class EvalVelocities(om.ExplicitComponent):
 
             vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
 
-            partials[velocities_name, vel_mtx_name] = np.einsum(
-                "ijk,j->ijk",
-                np.ones((num_eval_points, num, 3)),
-                inputs["circulations"][ind_1:ind_2],
-            ).flatten()
+            set_csc_partials(
+                partials,
+                velocities_name,
+                vel_mtx_name,
+                self.csc_structures[vel_mtx_name],
+                np.broadcast_to(inputs["circulations"][np.newaxis, ind_1:ind_2, np.newaxis], (num_eval_points, num, 3)),
+            )
 
             dv_dcirc[:, ind_1:ind_2, :] = inputs[vel_mtx_name].reshape((num_eval_points, num, 3))
 
             ind_1 += num
 
-        partials[velocities_name, "circulations"] = dv_dcirc.flatten()
+        partials[velocities_name, "circulations"] = dv_dcirc.transpose((0, 2, 1)).reshape(
+            (num_eval_points * 3, system_size)
+        )

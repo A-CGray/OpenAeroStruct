@@ -2,6 +2,8 @@ import numpy as np
 
 import openmdao.api as om
 
+from openaerostruct.utils.sparse import declare_csc_partials, set_csc_partials
+
 
 class VLMMtxRHSComp(om.ExplicitComponent):
     """
@@ -70,6 +72,7 @@ class VLMMtxRHSComp(om.ExplicitComponent):
 
         ind_1 = 0
         ind_2 = 0
+        self.csc_structures = dict()
 
         # Loop through each surface to add inputs and set up derivatives.
         # We keep track of the surface's indices within the total system's
@@ -97,17 +100,22 @@ class VLMMtxRHSComp(om.ExplicitComponent):
             normals_indices = np.arange(num * 3).reshape((num, 3))
 
             # Declare each set of partials based on the indices, ind_1 and ind_2
-            self.declare_partials(
+            # These large partials are stored as CSC matrices for fast matrix-vector products
+            self.csc_structures["mtx", vel_mtx_name] = declare_csc_partials(
+                self,
                 "mtx",
                 vel_mtx_name,
                 rows=np.einsum("ij,k->ijk", mtx_indices[:, ind_1:ind_2], np.ones(3, int)).flatten(),
                 cols=velocities_indices.flatten(),
+                shape=(mtx_indices.size, velocities_indices.size),
             )
-            self.declare_partials(
+            self.csc_structures["mtx", normals_name] = declare_csc_partials(
+                self,
                 "mtx",
                 normals_name,
                 rows=np.einsum("ij,k->ijk", mtx_indices[ind_1:ind_2, :], np.ones(3, int)).flatten(),
                 cols=np.einsum("ik,j->ijk", normals_indices, np.ones(system_size, int)).flatten(),
+                shape=(mtx_indices.size, normals_indices.size),
             )
             self.declare_partials(
                 "rhs",
@@ -171,13 +179,20 @@ class VLMMtxRHSComp(om.ExplicitComponent):
             vel_mtx_name = "{}_{}_vel_mtx".format(name, "coll_pts")
             normals_name = "{}_normals".format(name)
 
-            partials["mtx", vel_mtx_name] = np.einsum(
-                "ijk,ik->ijk",
-                np.ones((system_size, num, 3)),
-                self.normals_n_3,
-            ).flatten()
-
-            partials["mtx", normals_name] = self.mtx_n_n_3[ind_1:ind_2, :, :].flatten()
+            set_csc_partials(
+                partials,
+                "mtx",
+                vel_mtx_name,
+                self.csc_structures["mtx", vel_mtx_name],
+                np.broadcast_to(self.normals_n_3[:, np.newaxis, :], (system_size, num, 3)),
+            )
+            set_csc_partials(
+                partials,
+                "mtx",
+                normals_name,
+                self.csc_structures["mtx", normals_name],
+                self.mtx_n_n_3[ind_1:ind_2, :, :],
+            )
 
             partials["rhs", normals_name] = -inputs["freestream_velocities"][ind_1:ind_2, :].flatten()
 
