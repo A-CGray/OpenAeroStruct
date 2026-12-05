@@ -1,7 +1,6 @@
 import openmdao.api as om
-from openaerostruct.aerodynamics.get_vectors import GetVectors
 from openaerostruct.aerodynamics.collocation_points import CollocationPoints
-from openaerostruct.aerodynamics.eval_mtx import EvalVelMtx
+from openaerostruct.aerodynamics.eval_mtx import EvalVelMtxFromMesh
 from openaerostruct.aerodynamics.convert_velocity import ConvertVelocity
 from openaerostruct.aerodynamics.mtx_rhs import VLMMtxRHSComp
 from openaerostruct.aerodynamics.solve_matrix import SolveMatrix
@@ -49,18 +48,10 @@ class VLMStates(om.Group):
         # Compute the vortex mesh based off the deformed aerodynamic mesh
         self.add_subsystem("vortex_mesh", VortexMesh(surfaces=surfaces), promotes_inputs=["*"], promotes_outputs=["*"])
 
-        # Get vectors from mesh points to collocation points
-        self.add_subsystem(
-            "get_vectors",
-            GetVectors(surfaces=surfaces, num_eval_points=num_collocation_points, eval_name="coll_pts"),
-            promotes_inputs=["*"],
-            promotes_outputs=["*"],
-        )
-
-        # Construct matrix based on rings, not horseshoes
+        # Construct matrix based on rings, not horseshoes, from the vectors from the mesh points to the collocation points
         self.add_subsystem(
             "mtx_assy",
-            EvalVelMtx(surfaces=surfaces, num_eval_points=num_collocation_points, eval_name="coll_pts"),
+            EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=num_collocation_points, eval_name="coll_pts"),
             promotes_inputs=["*"],
             promotes_outputs=["*"],
         )
@@ -97,18 +88,10 @@ class VLMStates(om.Group):
             promotes_outputs=["*"],
         )
 
-        # Eval force vectors
-        self.add_subsystem(
-            "get_vectors_force",
-            GetVectors(surfaces=surfaces, num_eval_points=num_force_points, eval_name="force_pts"),
-            promotes_inputs=["*"],
-            promotes_outputs=["*"],
-        )
-
-        # Set up force mtx
+        # Set up force mtx from the vectors from the mesh points to the force points
         self.add_subsystem(
             "mtx_assy_forces",
-            EvalVelMtx(surfaces=surfaces, num_eval_points=num_force_points, eval_name="force_pts"),
+            EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=num_force_points, eval_name="force_pts"),
             promotes_inputs=["*"],
             promotes_outputs=["*"],
         )

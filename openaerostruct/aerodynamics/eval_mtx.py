@@ -3,15 +3,6 @@ import numpy as np
 import openmdao.api as om
 from scipy.sparse import csc_matrix
 
-try:
-    # OpenMDAO 3.41 added subjacs stored as scipy sparse matrices, whose matrix-vector products are much faster than
-    # those of subjacs declared with rows and cols.
-    from openmdao.jacobians.subjac import CSCSubjac  # noqa: F401
-
-    IS_SPARSE_SUBJAC_SUPPORTED = True
-except ImportError:
-    IS_SPARSE_SUBJAC_SUPPORTED = False
-
 
 tol = 1e-10
 FOUR_PI = 4.0 * np.pi
@@ -397,7 +388,277 @@ def _compute_ring_jacobians(vectors, u):
     return derivs
 
 
-class EvalVelMtx(om.ExplicitComponent):
+def _is_right_wing(surface):
+    """
+    Check whether a symmetric surface is the right half of the wing, in which case its "y" indexing is flipped.
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+
+    Returns
+    -------
+    bool
+        True if the surface mesh goes from the root to the tip.
+    """
+    return abs(surface["mesh"][0, 0, 1]) < abs(surface["mesh"][0, -1, 1])
+
+
+def _get_actual_mesh_size(surface):
+    """
+    Get the size of the vortex mesh of a surface, including its mirror images about the symmetry and ground planes.
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+
+    Returns
+    -------
+    nx_actual, ny_actual : int
+        Number of chordwise and spanwise vortex mesh nodes.
+    """
+    nx, ny = surface["mesh"].shape[:2]
+    nx_actual = 2 * nx if surface.get("groundplane", False) else nx
+    ny_actual = 2 * ny - 1 if surface["symmetry"] else ny
+    return nx_actual, ny_actual
+
+
+def _get_ring_jacobian_indices(surface, num_eval_points):
+    """
+    Get the indices of the vel_mtx entry and of the vortex mesh node that each ring Jacobian entry corresponds to.
+
+    The ring Jacobian entries are ordered as the arrays returned by _compute_ring_jacobians, stacked over the real
+    surface and its ground-plane mirror image (if any): [surface, node (A, B, C, D), eval point, i, j, a, b], where j
+    runs over the panels of the real and the mirrored halves for symmetric surfaces.
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+    num_eval_points : int
+        Number of evaluation points.
+
+    Returns
+    -------
+    rows : numpy array of int
+        Flattened vel_mtx index of each Jacobian entry.
+    eval_indices : numpy array of int
+        Index of the evaluation point of each Jacobian entry.
+    node_indices : numpy array of int
+        Flattened index (within the [nx_actual, ny_actual, 3] vortex mesh) of the vortex mesh coordinate of each
+        Jacobian entry.
+    """
+    nx, ny = surface["mesh"].shape[:2]
+    nx_actual, ny_actual = _get_actual_mesh_size(surface)
+    num_surfaces_to_compute = nx_actual // nx
+    num_ring_cols = ny_actual - 1
+
+    surf_idx, vertex_idx, eval_idx, i_idx, j_idx, a_idx, b_idx = np.meshgrid(
+        np.arange(num_surfaces_to_compute),
+        np.arange(4),
+        np.arange(num_eval_points),
+        np.arange(nx - 1),
+        np.arange(num_ring_cols),
+        np.arange(3),
+        np.arange(3),
+        indexing="ij",
+        sparse=True,
+    )
+
+    # Offsets of nodes A, B, C and D from the (i, j) node of each ring
+    node_i_offsets = np.array([0, 0, 1, 1])[vertex_idx]
+    node_j_offsets = np.array([1, 0, 0, 1])[vertex_idx]
+    node_i = surf_idx * nx + i_idx + node_i_offsets
+    node_j = j_idx + node_j_offsets
+
+    # The mirrored panels of a symmetric surface contribute to the vel_mtx entry of their real counterparts
+    if surface["symmetry"]:
+        panel_j = np.where(j_idx < ny - 1, j_idx, 2 * (ny - 1) - 1 - j_idx)
+        if _is_right_wing(surface):
+            panel_j = ny - 2 - panel_j
+    else:
+        panel_j = j_idx
+
+    shape = np.broadcast_shapes(node_i.shape, node_j.shape, eval_idx.shape, a_idx.shape, b_idx.shape)
+    rows = np.broadcast_to(((eval_idx * (nx - 1) + i_idx) * (ny - 1) + panel_j) * 3 + a_idx, shape).ravel()
+    eval_indices = np.broadcast_to(eval_idx, shape).ravel()
+    node_indices = np.broadcast_to((node_i * ny_actual + node_j) * 3 + b_idx, shape).ravel()
+    return rows, eval_indices, node_indices
+
+
+class _EvalVelMtxBase(om.ExplicitComponent):
+    """
+    Base class for the components that compute the aerodynamic influence coefficient (AIC) matrices of the VLM.
+
+    Each vel_mtx Jacobian is a sum of ring Jacobian entries (see _get_ring_jacobian_indices), where several ring
+    entries can map to the same Jacobian entry. Subclasses declare their Jacobians with _declare_ring_partials, which
+    precomputes that mapping.
+    """
+
+    def initialize(self):
+        self.options.declare("surfaces", types=list)
+        self.options.declare("eval_name", types=str)
+        self.options.declare("num_eval_points", types=int)
+
+        # (of, wrt, entry_indices, sign, csc_structure) for each Jacobian declared by _declare_ring_partials
+        self._ring_partials = []
+
+    def _setup_alpha_partials(self, surface, vel_mtx_name):
+        """
+        Declare the partials of a vel_mtx with respect to alpha.
+
+        alpha only affects the direction of the semi-infinite trailing vortices, which only contribute to the last
+        chordwise row of panels.
+        """
+        nx, ny = surface["mesh"].shape[:2]
+        num_eval_points = self.options["num_eval_points"]
+        vel_mtx_indices = np.arange(num_eval_points * (nx - 1) * (ny - 1) * 3).reshape(
+            (num_eval_points, nx - 1, ny - 1, 3)
+        )
+        alpha_rows = vel_mtx_indices[:, -1, :, :].flatten()
+        self.declare_partials(vel_mtx_name, "alpha", rows=alpha_rows, cols=np.zeros_like(alpha_rows))
+
+    def _declare_ring_partials(self, of, wrt, rows, cols, shape, sign):
+        """
+        Declare a sparse Jacobian that is the sum of ring Jacobian entries.
+
+        Parameters
+        ----------
+        of, wrt : str
+            Names of the output and input.
+        rows, cols : numpy array of int
+            Jacobian row and column of each ring Jacobian entry. Repeated (row, col) pairs are summed.
+        shape : tuple of int
+            Shape of the Jacobian.
+        sign : float
+            Factor applied to the ring Jacobian entries.
+        """
+        # Sorting the unique entries by column then row gives the CSC ordering.
+        keys = cols.astype(np.int64) * shape[0] + rows
+        unique_keys, entry_indices = np.unique(keys, return_inverse=True)
+        jac_rows = unique_keys % shape[0]
+        jac_cols = unique_keys // shape[0]
+
+        # Sparse matrix subjacs have much faster matrix-vector products than subjacs declared with rows and cols.
+        indptr = np.zeros(shape[1] + 1, dtype=int)
+        np.cumsum(np.bincount(jac_cols, minlength=shape[1]), out=indptr[1:])
+        jac = csc_matrix((np.ones(jac_rows.size), jac_rows, indptr), shape=shape)
+        self.declare_partials(of, wrt, val=jac)
+
+        self._ring_partials.append((of, wrt, entry_indices, sign, (jac.indices, jac.indptr, shape)))
+
+    def _set_ring_partials(self, partials, of, ring_jacobians):
+        """
+        Set the Jacobians declared with _declare_ring_partials for an output from the ring Jacobian entries.
+        """
+        for jac_of, wrt, entry_indices, sign, (indices, indptr, shape) in self._ring_partials:
+            if jac_of != of:
+                continue
+            jac_data = np.bincount(entry_indices, ring_jacobians, minlength=indices.size)
+            if sign != 1.0:
+                jac_data *= sign
+            partials[of, wrt] = csc_matrix((jac_data, indices, indptr), shape=shape)
+
+    def _compute_vel_mtx(self, surface, vectors, alpha):
+        """
+        Compute the vel_mtx of a surface.
+
+        Parameters
+        ----------
+        surface : dict
+            Surface dictionary.
+        vectors : numpy array[num_eval_points, nx_actual, ny_actual, 3]
+            Vectors from the vortex mesh nodes to the evaluation points.
+        alpha : float
+            Angle of attack in degrees.
+
+        Returns
+        -------
+        numpy array[num_eval_points, nx - 1, ny - 1, 3]
+            The vel_mtx.
+        """
+        nx, ny = surface["mesh"].shape[:2]
+        u = (np.cos(alpha * np.pi / 180.0), 0.0, np.sin(alpha * np.pi / 180.0))
+
+        # Here, we compute the AIC terms from the four filaments that make up a ring around each panel. Thus, we are
+        # using vortex rings to construct the AIC matrix. Later, we will convert these to horseshoe vortices to compute
+        # the panel forces. With ground effect, the image of the surface in the ground plane has opposite circulation.
+        vel_mtx = _compute_ring_velocities(vectors[:, :nx], u)
+        if surface.get("groundplane", False):
+            vel_mtx -= _compute_ring_velocities(vectors[:, nx:], u)
+
+        # If the surface is symmetric, add the contribution of the mirrored panels to the real ones.
+        if surface["symmetry"]:
+            vel_mtx = vel_mtx[:, :, : ny - 1, :] + vel_mtx[:, :, ny - 1 :, :][:, :, ::-1, :]
+
+            # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
+            if _is_right_wing(surface):
+                vel_mtx = vel_mtx[:, :, ::-1, :]
+
+        return vel_mtx
+
+    def _compute_vel_mtx_partials(self, surface, vectors, alpha):
+        """
+        Compute the ring Jacobian entries and the alpha derivatives of the vel_mtx of a surface.
+
+        Parameters
+        ----------
+        surface : dict
+            Surface dictionary.
+        vectors : numpy array[num_eval_points, nx_actual, ny_actual, 3]
+            Vectors from the vortex mesh nodes to the evaluation points.
+        alpha : float
+            Angle of attack in degrees.
+
+        Returns
+        -------
+        ring_jacobians : numpy array
+            Flattened ring Jacobian entries, ordered as described in _get_ring_jacobian_indices.
+        dvel_mtx_dalpha : numpy array
+            Flattened derivative of the vel_mtx with respect to alpha, for the last row of panels.
+        """
+        nx, ny = surface["mesh"].shape[:2]
+        cosa = np.cos(alpha * np.pi / 180.0)
+        sina = np.sin(alpha * np.pi / 180.0)
+        u = (cosa, 0.0, sina)
+        # Derivative of the trailing vortex direction with respect to alpha (in degrees)
+        u_deriv = (-sina * np.pi / 180.0, 0.0, cosa * np.pi / 180.0)
+
+        if surface.get("groundplane", False):
+            # The image of the surface in the ground plane has opposite circulation
+            surfaces_to_compute = [vectors[:, :nx], vectors[:, nx:]]
+            vortex_mults = [1.0, -1.0]
+        else:
+            surfaces_to_compute = [vectors]
+            vortex_mults = [1.0]
+
+        ring_jacobians = []
+        dvel_mtx_dalpha = np.zeros((vectors.shape[0], vectors.shape[2] - 1, 3))
+        for surface_to_compute, vortex_mult in zip(surfaces_to_compute, vortex_mults):
+            derivs = _compute_ring_jacobians(surface_to_compute, u)
+            if vortex_mult != 1.0:
+                derivs *= vortex_mult
+            ring_jacobians.append(derivs.ravel())
+
+            # The semi-infinite trailing vortices are the only terms that depend on alpha
+            trailing_r = _split_components(surface_to_compute[:, -1])
+            trailing_n = _compute_norm(trailing_r)
+            dres = _compute_semi_infinite_vortex_u_deriv(u, trailing_r, trailing_n, u_deriv)
+            dvel_mtx_dalpha += vortex_mult * (dres[:, :-1] - dres[:, 1:])
+
+        if surface["symmetry"]:
+            dvel_mtx_dalpha = dvel_mtx_dalpha[:, : ny - 1, :] + dvel_mtx_dalpha[:, ny - 1 :, :][:, ::-1, :]
+
+            # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
+            if _is_right_wing(surface):
+                dvel_mtx_dalpha = dvel_mtx_dalpha[:, ::-1, :]
+
+        return np.concatenate(ring_jacobians), dvel_mtx_dalpha.ravel()
+
+
+class EvalVelMtx(_EvalVelMtxBase):
     """
     Computes the aerodynamic influence coefficient (AIC) matrix for the VLM
     analysis.
@@ -449,10 +710,87 @@ class EvalVelMtx(om.ExplicitComponent):
         combination of surface name and evaluation points name.
     """
 
-    def initialize(self):
-        self.options.declare("surfaces", types=list)
-        self.options.declare("eval_name", types=str)
-        self.options.declare("num_eval_points", types=int)
+    def setup(self):
+        surfaces = self.options["surfaces"]
+        eval_name = self.options["eval_name"]
+        num_eval_points = self.options["num_eval_points"]
+
+        self.add_input("alpha", val=1.0, units="deg", tags=["mphys_input"])
+        self._ring_partials = []
+
+        for surface in surfaces:
+            nx, ny = surface["mesh"].shape[:2]
+            name = surface["name"]
+            nx_actual, ny_actual = _get_actual_mesh_size(surface)
+
+            # Get the names for the vectors and vel_mtx. We have the lifting
+            # surface name coming in here, as well as the eval_name.
+            vectors_name = "{}_{}_vectors".format(name, eval_name)
+            vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
+
+            self.add_input(vectors_name, shape=(num_eval_points, nx_actual, ny_actual, 3), units="m")
+            self.add_output(vel_mtx_name, shape=(num_eval_points, nx - 1, ny - 1, 3), units="1/m")
+
+            rows, eval_indices, node_indices = _get_ring_jacobian_indices(surface, num_eval_points)
+            mesh_size = nx_actual * ny_actual * 3
+            vel_mtx_size = num_eval_points * (nx - 1) * (ny - 1) * 3
+            self._declare_ring_partials(
+                vel_mtx_name,
+                vectors_name,
+                rows,
+                eval_indices * mesh_size + node_indices,
+                (vel_mtx_size, num_eval_points * mesh_size),
+                1.0,
+            )
+            self._setup_alpha_partials(surface, vel_mtx_name)
+
+    def compute(self, inputs, outputs):
+        eval_name = self.options["eval_name"]
+        alpha = inputs["alpha"][0]
+
+        for surface in self.options["surfaces"]:
+            name = surface["name"]
+            vectors_name = "{}_{}_vectors".format(name, eval_name)
+            vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
+            outputs[vel_mtx_name] = self._compute_vel_mtx(surface, inputs[vectors_name], alpha)
+
+    def compute_partials(self, inputs, partials):
+        eval_name = self.options["eval_name"]
+        alpha = inputs["alpha"][0]
+
+        for surface in self.options["surfaces"]:
+            name = surface["name"]
+            vectors_name = "{}_{}_vectors".format(name, eval_name)
+            vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
+            ring_jacobians, dvel_mtx_dalpha = self._compute_vel_mtx_partials(surface, inputs[vectors_name], alpha)
+            self._set_ring_partials(partials, vel_mtx_name, ring_jacobians)
+            partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha
+
+
+class EvalVelMtxFromMesh(_EvalVelMtxBase):
+    """
+    Computes the aerodynamic influence coefficient (AIC) matrix for the VLM analysis directly from the vortex meshes
+    and the evaluation points.
+
+    This is equivalent to a GetVectors component followed by an EvalVelMtx component, but it does not store the very
+    large arrays of vectors from every vortex mesh node to every evaluation point as OpenMDAO variables. See EvalVelMtx
+    for details of the calculations.
+
+    Parameters
+    ----------
+    alpha : float
+        The angle of attack for the aircraft (all lifting surfaces) in degrees.
+    vortex_mesh[nx, ny, 3] : numpy array
+        The vortex mesh of each lifting surface, including the mirrored copies of the mesh about the symmetry plane
+        (for symmetric surfaces, ny is 2 * ny - 1) and the ground plane (with ground effect, nx is 2 * nx).
+    eval_name[num_eval_points, 3] : numpy array
+        The evaluation points, either collocation or force points.
+
+    Returns
+    -------
+    vel_mtx[num_eval_points, nx - 1, ny - 1, 3] : numpy array
+        The AIC matrix for each lifting surface and evaluation points name.
+    """
 
     def setup(self):
         surfaces = self.options["surfaces"]
@@ -460,281 +798,61 @@ class EvalVelMtx(om.ExplicitComponent):
         num_eval_points = self.options["num_eval_points"]
 
         self.add_input("alpha", val=1.0, units="deg", tags=["mphys_input"])
-
-        self.surface_indices_repeated = dict()
-        self.vel_mtx_jac_entry_indices = dict()
-        self.vel_mtx_jac_csc_structure = dict()
+        self.add_input(eval_name, val=np.zeros((num_eval_points, 3)), units="m")
+        self._ring_partials = []
 
         for surface in surfaces:
-            mesh = surface["mesh"]
-            nx = mesh.shape[0]
-            ny = mesh.shape[1]
+            nx, ny = surface["mesh"].shape[:2]
             name = surface["name"]
+            nx_actual, ny_actual = _get_actual_mesh_size(surface)
 
-            ground_effect = surface.get("groundplane", False)
-
-            # Get the names for the vectors and vel_mtx. We have the lifting
-            # surface name coming in here, as well as the eval_name.
-            vectors_name = "{}_{}_vectors".format(name, eval_name)
+            mesh_name = name + "_vortex_mesh"
             vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
 
-            # Here we set up the rows and cols for the sparse Jacobians.
-
-            # The logic differs if the surface is symmetric or not, due to the
-            # existence of the "ghost" surface; the reflection of the actual.
-            if ground_effect:
-                nx_actual = 2 * nx
-            else:
-                nx_actual = nx
-            if surface["symmetry"]:
-                ny_actual = 2 * ny - 1
-                duplicate_jac_entry_idx_set_1 = np.array([], int)
-                duplicate_jac_entry_idx_set_2 = np.array([], int)
-                jac_start_ind_running_total = 0
-            else:
-                ny_actual = ny
-
-            self.add_input(vectors_name, shape=(num_eval_points, nx_actual, ny_actual, 3), units="m")
-
-            # Get an array of indices representing the number of entries
-            # in the vectors array.
-            vectors_indices = np.arange(num_eval_points * nx_actual * ny_actual * 3).reshape(
-                (num_eval_points, nx_actual, ny_actual, 3)
-            )
-            vel_mtx_indices = np.arange(num_eval_points * (nx - 1) * (ny - 1) * 3).reshape(
-                (num_eval_points, nx - 1, ny - 1, 3)
-            )
-            vel_mtx_idx_expanded = np.arange(num_eval_points * (nx - 1) * (ny - 1) * 3 * 3).reshape(
-                (num_eval_points, nx - 1, ny - 1, 3, 3)
-            )
-            aic_base = np.einsum("ijkl,m->ijklm", vel_mtx_indices, np.ones(3, int))
-            aic_len = np.sum(np.prod(aic_base.shape))
-
-            if ground_effect:
-                # mirrored surface along the x mesh direction
-                surfaces_to_compute = [vectors_indices[:, :nx, :], vectors_indices[:, nx:, :]]
-            else:
-                surfaces_to_compute = [vectors_indices[:, :, :]]
-
-            rows = np.array([], int)
-            cols = np.array([], int)
-
-            for surface_to_compute in surfaces_to_compute:
-                inds_A = surface_to_compute[:, 0:-1, 1:, :]
-                inds_B = surface_to_compute[:, 0:-1, 0:-1, :]
-                inds_C = surface_to_compute[:, 1:, 0:-1, :]
-                inds_D = surface_to_compute[:, 1:, 1:, :]
-                vertices_to_compute = [inds_A, inds_B, inds_C, inds_D]
-                # symmetric meshes end up with duplicated jacobian entries that need to be deleted later
-                # vertices A and D duplicate their last entries y-wise
-                # vertices B and C duplicate their first entries y-wise
-                jac_dup_sets = [1, 2, 2, 1]
-                for ivert, vertex_to_compute in enumerate(vertices_to_compute):
-                    jac_dup_set = jac_dup_sets[ivert]
-                    if surface["symmetry"]:
-                        rows = np.concatenate([rows, aic_base.flatten()])
-                        cols = np.concatenate(
-                            [
-                                cols,
-                                np.einsum(
-                                    "ijkm,l->ijklm", vertex_to_compute[:, :, : ny - 1, :], np.ones(3, int)
-                                ).flatten(),
-                            ]
-                        )
-                        if jac_dup_set == 1:
-                            duplicate_jac_entry_idx_set_1 = np.concatenate(
-                                [
-                                    duplicate_jac_entry_idx_set_1,
-                                    jac_start_ind_running_total + vel_mtx_idx_expanded[:, :, -1, :, :].flatten(),
-                                ]
-                            )
-                        jac_start_ind_running_total += aic_len
-
-                        rows = np.concatenate([rows, aic_base[:, :, ::-1, :].flatten()])
-                        cols = np.concatenate(
-                            [
-                                cols,
-                                np.einsum(
-                                    "ijkm,l->ijklm", vertex_to_compute[:, :, ny - 1 :, :], np.ones(3, int)
-                                ).flatten(),
-                            ]
-                        )
-                        if jac_dup_set == 2:
-                            duplicate_jac_entry_idx_set_2 = np.concatenate(
-                                [
-                                    duplicate_jac_entry_idx_set_2,
-                                    jac_start_ind_running_total + vel_mtx_idx_expanded[:, :, 0, :, :].flatten(),
-                                ]
-                            )
-                        jac_start_ind_running_total += aic_len
-
-                    else:
-                        rows = np.concatenate([rows, aic_base.flatten()])
-                        cols = np.concatenate(
-                            [cols, np.einsum("ijkm,l->ijklm", vertex_to_compute[:, :, :, :], np.ones(3, int)).flatten()]
-                        )
-
-            if surface["symmetry"]:
-                # need to determine the location of duplicate indices, knock them out, and save the locations for compute_partials
-                self.surface_indices_repeated[name] = [
-                    duplicate_jac_entry_idx_set_1.copy(),
-                    duplicate_jac_entry_idx_set_2.copy(),
-                ]
-
-                is_kept = np.ones(cols.size, dtype=bool)
-                is_kept[duplicate_jac_entry_idx_set_2] = False
-                entry_indices = np.flatnonzero(is_kept)
-                cols = cols[is_kept]
-                rows = rows[is_kept]
-
-                # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
-                right_wing = abs(surface["mesh"][0, 0, 1]) < abs(surface["mesh"][0, -1, 1])
-                if right_wing:
-                    flipped_vel_mtx_indices = vel_mtx_indices[:, :, ::-1, :]
-                    flipped_rows = flipped_vel_mtx_indices.flatten()[rows]
-                    rows = flipped_rows
-            else:
-                entry_indices = np.arange(cols.size)
-
+            self.add_input(mesh_name, val=np.zeros((nx_actual, ny_actual, 3)), units="m")
             self.add_output(vel_mtx_name, shape=(num_eval_points, nx - 1, ny - 1, 3), units="1/m")
 
-            if IS_SPARSE_SUBJAC_SUPPORTED:
-                # Store the Jacobian as a CSC matrix, sorting the entries by column then row. entry_indices maps the
-                # derivatives assembled in compute_partials to the CSC data array.
-                jac_shape = (vel_mtx_indices.size, vectors_indices.size)
-                order = np.lexsort((rows, cols))
-                entry_indices = entry_indices[order]
-                rows = rows[order]
-                cols = cols[order]
-                indptr = np.zeros(jac_shape[1] + 1, dtype=int)
-                np.cumsum(np.bincount(cols, minlength=jac_shape[1]), out=indptr[1:])
-                jac = csc_matrix((np.ones(rows.size), rows, indptr), shape=jac_shape)
-                self.vel_mtx_jac_csc_structure[name] = (jac.indices, jac.indptr, jac_shape)
-                self.declare_partials(vel_mtx_name, vectors_name, val=jac)
-            else:
-                self.declare_partials(vel_mtx_name, vectors_name, rows=rows, cols=cols)
-            self.vel_mtx_jac_entry_indices[name] = entry_indices
+            # The vectors from the vortex mesh nodes to the evaluation points are eval_point - mesh_node, so the
+            # derivatives with respect to the mesh nodes are the negated ring Jacobians, and those with respect to the
+            # evaluation points are the ring Jacobians summed over the nodes.
+            rows, eval_indices, node_indices = _get_ring_jacobian_indices(surface, num_eval_points)
+            vel_mtx_size = num_eval_points * (nx - 1) * (ny - 1) * 3
+            self._declare_ring_partials(
+                vel_mtx_name, mesh_name, rows, node_indices, (vel_mtx_size, nx_actual * ny_actual * 3), -1.0
+            )
+            self._declare_ring_partials(
+                vel_mtx_name,
+                eval_name,
+                rows,
+                eval_indices * 3 + node_indices % 3,
+                (vel_mtx_size, num_eval_points * 3),
+                1.0,
+            )
+            self._setup_alpha_partials(surface, vel_mtx_name)
 
-            # alpha only affects the direction of the semi-infinite trailing vortices, which only contribute to the
-            # last chordwise row of panels
-            alpha_rows = vel_mtx_indices[:, -1, :, :].flatten()
-            self.declare_partials(vel_mtx_name, "alpha", rows=alpha_rows, cols=np.zeros_like(alpha_rows))
+    def _compute_vectors(self, inputs, surface):
+        """
+        Compute the vectors from the vortex mesh nodes of a surface to the evaluation points.
+        """
+        eval_points = inputs[self.options["eval_name"]]
+        mesh = inputs[surface["name"] + "_vortex_mesh"]
+        return eval_points[:, np.newaxis, np.newaxis, :] - mesh[np.newaxis, :, :, :]
 
     def compute(self, inputs, outputs):
-        surfaces = self.options["surfaces"]
         eval_name = self.options["eval_name"]
-
         alpha = inputs["alpha"][0]
-        cosa = np.cos(alpha * np.pi / 180.0)
-        sina = np.sin(alpha * np.pi / 180.0)
-        u = (cosa, 0.0, sina)
 
-        for surface in surfaces:
-            nx = surface["mesh"].shape[0]
-            ny = surface["mesh"].shape[1]
-            name = surface["name"]
-            ground_effect = surface.get("groundplane", False)
-
-            vectors_name = "{}_{}_vectors".format(name, eval_name)
-            vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
-
-            # Here, we compute the AIC terms from the four filaments that make up a ring around each panel. Thus, we
-            # are using vortex rings to construct the AIC matrix. Later, we will convert these to horseshoe vortices
-            # to compute the panel forces.
-            if ground_effect:
-                # mirrored surface along the x mesh direction
-                surfaces_to_compute = [inputs[vectors_name][:, :nx, :, :], inputs[vectors_name][:, nx:, :, :]]
-                vortex_mults = [1.0, -1.0]
-            else:
-                surfaces_to_compute = [inputs[vectors_name]]
-                vortex_mults = [1.0]
-
-            vel_mtx = sum(
-                vortex_mult * _compute_ring_velocities(surface_to_compute, u)
-                for surface_to_compute, vortex_mult in zip(surfaces_to_compute, vortex_mults)
-            )
-
-            # If the surface is symmetric, add the contribution of the mirrored panels to the real ones.
-            if surface["symmetry"]:
-                vel_mtx = vel_mtx[:, :, : ny - 1, :] + vel_mtx[:, :, ny - 1 :, :][:, :, ::-1, :]
-
-                # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
-                right_wing = abs(surface["mesh"][0, 0, 1]) < abs(surface["mesh"][0, -1, 1])
-                if right_wing:
-                    vel_mtx = vel_mtx[:, :, ::-1, :]
-
-            outputs[vel_mtx_name] = vel_mtx
+        for surface in self.options["surfaces"]:
+            vel_mtx_name = "{}_{}_vel_mtx".format(surface["name"], eval_name)
+            outputs[vel_mtx_name] = self._compute_vel_mtx(surface, self._compute_vectors(inputs, surface), alpha)
 
     def compute_partials(self, inputs, partials):
-        surfaces = self.options["surfaces"]
         eval_name = self.options["eval_name"]
-
         alpha = inputs["alpha"][0]
-        cosa = np.cos(alpha * np.pi / 180.0)
-        sina = np.sin(alpha * np.pi / 180.0)
-        u = (cosa, 0.0, sina)
-        # Derivative of the trailing vortex direction with respect to alpha (in degrees)
-        u_deriv = (-sina * np.pi / 180.0, 0.0, cosa * np.pi / 180.0)
 
-        for surface in surfaces:
-            nx = surface["mesh"].shape[0]
-            ny = surface["mesh"].shape[1]
-            name = surface["name"]
-            ground_effect = surface.get("groundplane", False)
-
-            vectors_name = "{}_{}_vectors".format(name, eval_name)
-            vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
-
-            if ground_effect:
-                # mirrored surface along the x mesh direction
-                surfaces_to_compute = [inputs[vectors_name][:, :nx, :, :], inputs[vectors_name][:, nx:, :, :]]
-                vortex_mults = [1.0, -1.0]
-            else:
-                surfaces_to_compute = [inputs[vectors_name]]
-                vortex_mults = [1.0]
-
-            assembled_derivs = []
-            num_eval_points = inputs[vectors_name].shape[0]
-            num_trailing_vortices = inputs[vectors_name].shape[2] - 1
-            dvel_mtx_dalpha = np.zeros((num_eval_points, num_trailing_vortices, 3))
-
-            for surface_to_compute, vortex_mult in zip(surfaces_to_compute, vortex_mults):
-                derivs = _compute_ring_jacobians(surface_to_compute, u)
-                if vortex_mult != 1.0:
-                    derivs *= vortex_mult
-
-                # The semi-infinite trailing vortices are the only terms that depend on alpha
-                trailing_r = _split_components(surface_to_compute[:, -1])
-                trailing_n = _compute_norm(trailing_r)
-                dres = _compute_semi_infinite_vortex_u_deriv(u, trailing_r, trailing_n, u_deriv)
-                dres = vortex_mult * (dres[:, :-1] - dres[:, 1:])
-                dvel_mtx_dalpha += dres
-
-                if surface["symmetry"]:
-                    # The Jacobian entries are ordered by node (A, B, C, D), then by the real and mirrored halves.
-                    derivs = derivs.reshape((4, num_eval_points, nx - 1, 2, ny - 1, 3, 3)).transpose(
-                        (0, 3, 1, 2, 4, 5, 6)
-                    )
-                assembled_derivs.append(derivs.ravel())
-
-            assembled_derivs = np.concatenate(assembled_derivs)
-
-            if surface["symmetry"]:
-                # now, combine the duplicate entries and delete the repeated ones
-                first_repeated_index, second_repeated_index = self.surface_indices_repeated[name]
-                assembled_derivs[first_repeated_index] += assembled_derivs[second_repeated_index]
-            jac_data = assembled_derivs[self.vel_mtx_jac_entry_indices[name]]
-            if IS_SPARSE_SUBJAC_SUPPORTED:
-                indices, indptr, jac_shape = self.vel_mtx_jac_csc_structure[name]
-                partials[vel_mtx_name, vectors_name] = csc_matrix((jac_data, indices, indptr), shape=jac_shape)
-            else:
-                partials[vel_mtx_name, vectors_name] = jac_data
-
-            if surface["symmetry"]:
-                dvel_mtx_dalpha = dvel_mtx_dalpha[:, : ny - 1, :] + dvel_mtx_dalpha[:, ny - 1 :, :][:, ::-1, :]
-
-                # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
-                right_wing = abs(surface["mesh"][0, 0, 1]) < abs(surface["mesh"][0, -1, 1])
-                if right_wing:
-                    dvel_mtx_dalpha = dvel_mtx_dalpha[:, ::-1, :]
-            partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha.flatten()
+        for surface in self.options["surfaces"]:
+            vel_mtx_name = "{}_{}_vel_mtx".format(surface["name"], eval_name)
+            vectors = self._compute_vectors(inputs, surface)
+            ring_jacobians, dvel_mtx_dalpha = self._compute_vel_mtx_partials(surface, vectors, alpha)
+            self._set_ring_partials(partials, vel_mtx_name, ring_jacobians)
+            partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha

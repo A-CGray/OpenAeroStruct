@@ -4,9 +4,8 @@ Class definition for CompressibleVLMStates.
 
 import openmdao.api as om
 
-from openaerostruct.aerodynamics.get_vectors import GetVectors
 from openaerostruct.aerodynamics.collocation_points import CollocationPoints
-from openaerostruct.aerodynamics.eval_mtx import EvalVelMtx
+from openaerostruct.aerodynamics.eval_mtx import EvalVelMtxFromMesh
 from openaerostruct.aerodynamics.convert_velocity import ConvertVelocity
 from openaerostruct.aerodynamics.mtx_rhs import VLMMtxRHSComp
 from openaerostruct.aerodynamics.solve_matrix import SolveMatrix
@@ -109,25 +108,17 @@ class CompressibleVLMStates(om.Group):
         # Compute the vortex mesh based off the deformed aerodynamic mesh
         self.add_subsystem("vortex_mesh", VortexMesh(surfaces=surfaces), promotes_outputs=["*"])
 
-        # Get vectors from mesh points to collocation points
-        self.add_subsystem(
-            "get_vectors",
-            GetVectors(surfaces=surfaces, num_eval_points=num_collocation_points, eval_name="coll_pts"),
-            promotes_inputs=["*"],
-            promotes_outputs=["*"],
-        )
-
         # In the PG domain, alpha and beta are zero.
         indep_var_comp = om.IndepVarComp()
         indep_var_comp.add_output("alpha_pg", val=0.0, units="deg")
         indep_var_comp.add_output("beta_pg", val=0.0, units="deg")
         self.add_subsystem("pg_frame", indep_var_comp)
 
-        # Construct matrix based on rings, not horseshoes
+        # Construct matrix based on rings, not horseshoes, from the vectors from the mesh points to the collocation points
         self.add_subsystem(
             "mtx_assy",
-            EvalVelMtx(surfaces=surfaces, num_eval_points=num_collocation_points, eval_name="coll_pts"),
-            promotes_inputs=["*_vectors"],
+            EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=num_collocation_points, eval_name="coll_pts"),
+            promotes_inputs=["coll_pts", "*_vortex_mesh"],
             promotes_outputs=["*"],
         )
 
@@ -169,20 +160,12 @@ class CompressibleVLMStates(om.Group):
             promotes_outputs=["*"],
         )
 
-        # Eval force vectors
-        self.add_subsystem(
-            "get_vectors_force",
-            GetVectors(surfaces=surfaces, num_eval_points=num_force_points, eval_name="force_pts"),
-            promotes_inputs=["*"],
-            promotes_outputs=["*"],
-        )
-
-        # Set up force mtx
+        # Set up force mtx from the vectors from the mesh points to the force points
         # Note, don't want to promote Alpha here because we are in the transformed system.
         self.add_subsystem(
             "mtx_assy_forces",
-            EvalVelMtx(surfaces=surfaces, num_eval_points=num_force_points, eval_name="force_pts"),
-            promotes_inputs=["*_force_pts_vectors"],
+            EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=num_force_points, eval_name="force_pts"),
+            promotes_inputs=["force_pts", "*_vortex_mesh"],
             promotes_outputs=["*"],
         )
 

@@ -5,10 +5,8 @@ from hypothesis import given, settings, strategies as st
 import openmdao.api as om
 from openmdao.utils.assert_utils import assert_check_partials
 
-from unittest import mock
-
-from openaerostruct.aerodynamics import eval_mtx
-from openaerostruct.aerodynamics.eval_mtx import EvalVelMtx
+from openaerostruct.aerodynamics.eval_mtx import EvalVelMtx, EvalVelMtxFromMesh
+from openaerostruct.aerodynamics.get_vectors import GetVectors
 from openaerostruct.utils.testing import (
     check_partials_at_inputs,
     run_test,
@@ -19,9 +17,9 @@ from openaerostruct.utils.testing import (
 NUM_EVAL_POINTS = 3
 
 
-def _get_vectors(surface, rng):
+def _get_lattice_and_eval_points(surface, rng):
     """
-    Build a vectors input for a surface, from random evaluation points to a regular vortex lattice.
+    Build a randomly perturbed regular vortex lattice for a surface, and random evaluation points.
 
     The evaluation points are offset from the lattice plane so that the induced velocity kernels are not singular.
     """
@@ -36,7 +34,39 @@ def _get_vectors(surface, rng):
     lattice += 0.05 * rng.normal(size=lattice.shape)
     eval_points = rng.uniform(-3.0, 3.0, size=(NUM_EVAL_POINTS, 3))
     eval_points[:, 2] = rng.uniform(0.5, 1.5, size=NUM_EVAL_POINTS)
+    return lattice, eval_points
+
+
+def _get_vectors(surface, rng):
+    """
+    Build a vectors input for a surface, from random evaluation points to a regular vortex lattice.
+    """
+    lattice, eval_points = _get_lattice_and_eval_points(surface, rng)
     return eval_points[:, np.newaxis, np.newaxis, :] - lattice[np.newaxis, :, :, :]
+
+
+def _get_surfaces(is_ground_effect, is_right_wing):
+    """
+    Get the default (symmetric and non-symmetric) or ground effect test surfaces, optionally flipped to the right.
+    """
+    surfaces = get_ground_effect_surfaces() if is_ground_effect else get_default_surfaces()
+    if is_right_wing:
+        for surface in surfaces:
+            surface["mesh"] = surface["mesh"][:, ::-1, :]
+            surface["mesh"][:, :, 1] *= -1.0
+    return surfaces
+
+
+def _get_mesh_inputs(surfaces, seed):
+    """
+    Get random vortex meshes for each surface, and evaluation points shared by all of them.
+    """
+    rng = np.random.default_rng(seed)
+    input_values = {}
+    for surface in surfaces:
+        lattice, input_values["test_name"] = _get_lattice_and_eval_points(surface, rng)
+        input_values[f"{surface['name']}_vortex_mesh"] = lattice
+    return input_values
 
 
 class Test(unittest.TestCase):
@@ -94,34 +124,6 @@ class TestAnalyticPartials(unittest.TestCase):
 
         comp = EvalVelMtx(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name")
         check_partials_at_inputs(comp, input_values, atol=1e-9, rtol=1e-8)
-
-    @settings(max_examples=5, deadline=None)
-    @given(
-        seed=st.integers(min_value=0, max_value=2**32 - 1),
-        is_ground_effect=st.booleans(),
-        is_right_wing=st.booleans(),
-    )
-    def test_partials_match_cs_without_sparse_subjacs(self, seed, is_ground_effect, is_right_wing):
-        """
-        Given an OpenMDAO version without scipy sparse subjacobians, so that the vectors partials are declared with
-        rows and cols,
-        when the partials of EvalVelMtx are checked against complex-step,
-        then they match for symmetric (left or right, with or without ground effect) and non-symmetric surfaces.
-        """
-        surfaces = get_ground_effect_surfaces() if is_ground_effect else get_default_surfaces()
-        if is_right_wing:
-            for surface in surfaces:
-                surface["mesh"] = surface["mesh"][:, ::-1, :]
-                surface["mesh"][:, :, 1] *= -1.0
-
-        rng = np.random.default_rng(seed)
-        input_values = {"alpha": 3.0}
-        for surface in surfaces:
-            input_values[f"{surface['name']}_test_name_vectors"] = _get_vectors(surface, rng)
-
-        with mock.patch.object(eval_mtx, "IS_SPARSE_SUBJAC_SUPPORTED", False):
-            comp = EvalVelMtx(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name")
-            check_partials_at_inputs(comp, input_values, atol=1e-9, rtol=1e-8)
 
 
 class GroundEffectTest(unittest.TestCase):
@@ -186,6 +188,78 @@ class TestRightWing(unittest.TestCase):
 
         data = prob.check_partials(compact_print=True, out_stream=None, method="cs", step=1e-40)
         assert_check_partials(data, atol=1e20, rtol=1e-6)
+
+
+class TestEvalVelMtxFromMesh(unittest.TestCase):
+    @settings(max_examples=10, deadline=None)
+    @given(
+        alpha=st.floats(min_value=-20.0, max_value=20.0, allow_nan=False),
+        seed=st.integers(min_value=0, max_value=2**32 - 1),
+        is_ground_effect=st.booleans(),
+        is_right_wing=st.booleans(),
+    )
+    def test_matches_get_vectors_and_eval_vel_mtx(self, alpha, seed, is_ground_effect, is_right_wing):
+        """
+        Given symmetric (left or right, with or without ground effect) and non-symmetric surfaces, random vortex meshes
+        and evaluation points, and an arbitrary angle of attack,
+        when the vel_mtx outputs are computed by EvalVelMtxFromMesh and by a GetVectors component followed by an
+        EvalVelMtx component,
+        then the two agree.
+        """
+        surfaces = _get_surfaces(is_ground_effect, is_right_wing)
+        input_values = _get_mesh_inputs(surfaces, seed)
+
+        fused_prob = om.Problem()
+        fused_prob.model.add_subsystem(
+            "comp",
+            EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name"),
+            promotes=["*"],
+        )
+        separate_prob = om.Problem()
+        separate_prob.model.add_subsystem(
+            "vectors",
+            GetVectors(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name"),
+            promotes=["*"],
+        )
+        separate_prob.model.add_subsystem(
+            "vel_mtx",
+            EvalVelMtx(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name"),
+            promotes=["*"],
+        )
+
+        for prob in [fused_prob, separate_prob]:
+            prob.setup()
+            prob.set_val("alpha", alpha)
+            for input_name, value in input_values.items():
+                prob.set_val(input_name, value)
+            prob.run_model()
+
+        for surface in surfaces:
+            vel_mtx_name = f"{surface['name']}_test_name_vel_mtx"
+            np.testing.assert_allclose(
+                fused_prob.get_val(vel_mtx_name), separate_prob.get_val(vel_mtx_name), rtol=1e-12, atol=1e-14
+            )
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        alpha=st.floats(min_value=-20.0, max_value=20.0, allow_nan=False),
+        seed=st.integers(min_value=0, max_value=2**32 - 1),
+        is_ground_effect=st.booleans(),
+        is_right_wing=st.booleans(),
+    )
+    def test_partials_match_cs(self, alpha, seed, is_ground_effect, is_right_wing):
+        """
+        Given symmetric (left or right, with or without ground effect) and non-symmetric surfaces, random vortex meshes
+        and evaluation points, and an arbitrary angle of attack,
+        when the partials of EvalVelMtxFromMesh are checked against complex-step,
+        then the analytic partials with respect to alpha, the vortex meshes and the evaluation points all match.
+        """
+        surfaces = _get_surfaces(is_ground_effect, is_right_wing)
+        input_values = _get_mesh_inputs(surfaces, seed)
+        input_values["alpha"] = alpha
+
+        comp = EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name")
+        check_partials_at_inputs(comp, input_values, atol=1e-9, rtol=1e-8)
 
 
 if __name__ == "__main__":
