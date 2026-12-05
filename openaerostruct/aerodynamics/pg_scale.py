@@ -3,6 +3,13 @@ import numpy as np
 import openmdao.api as om
 
 
+def _get_vector_component_indices(num_vectors, components):
+    """
+    Get the flattened indices of the given xyz components in an array of num_vectors 3-vectors.
+    """
+    return (3 * np.arange(num_vectors)[:, np.newaxis] + np.asarray(components)[np.newaxis, :]).flatten()
+
+
 class ScaleToPrandtlGlauert(om.ExplicitComponent):
     """
     Scale the wind frame coordinates to get the Prandtl-Glauert transformed
@@ -125,10 +132,25 @@ class ScaleToPrandtlGlauert(om.ExplicitComponent):
             normals_name = "{}_normals_pg".format(name)
             self.add_output(normals_name, shape=(nx - 1, ny - 1, 3))
 
-        # We'll compute all of sensitivities associated with Mach number through
-        # complex-step. Since it's a scalar this is pretty cheap.
-        self.declare_partials("*", "Mach_number", method="cs")
-        self.set_check_partial_options(wrt="Mach_number", method="fd", step=1e-8)
+        # Only the components that are scaled by the Prandtl-Glauert factor depend on the Mach number: the y and z
+        # components of points, all components of the rotational velocities and the x component of the normals.
+        mach_rows = _get_vector_component_indices(num_eval_points, [1, 2])
+        mach_cols = np.zeros_like(mach_rows)
+        for of_name in ["coll_pts_pg", "force_pts_pg", "bound_vecs_pg"]:
+            self.declare_partials(of_name, "Mach_number", rows=mach_rows, cols=mach_cols)
+        if rotational:
+            self.declare_partials("rotational_velocities_pg", "Mach_number")
+
+        for surface in surfaces:
+            nx = surface["mesh"].shape[0]
+            ny = surface["mesh"].shape[1]
+            name = surface["name"]
+
+            mach_rows = _get_vector_component_indices(nx * ny, [1, 2])
+            self.declare_partials("{}_def_mesh_pg".format(name), "Mach_number", rows=mach_rows, cols=0 * mach_rows)
+
+            mach_rows = _get_vector_component_indices((nx - 1) * (ny - 1), [0])
+            self.declare_partials("{}_normals_pg".format(name), "Mach_number", rows=mach_rows, cols=0 * mach_rows)
 
         row_col = np.arange(num_eval_points * 3)
 
@@ -218,6 +240,28 @@ class ScaleToPrandtlGlauert(om.ExplicitComponent):
             fact_rot = np.array([betaPG**2, betaPG, betaPG], M.dtype)
             partials["rotational_velocities_pg", "rotational_velocities_w_frame"] = np.tile(fact_rot, num_eval_pts)
 
+        # Derivatives with respect to the Mach number, dB/dM = -M/B
+        dbeta_dM = -M.item() / betaPG
+        for in_name, out_name in [
+            ("bound_vecs_w_frame", "bound_vecs_pg"),
+            ("coll_pts_w_frame", "coll_pts_pg"),
+            ("force_pts_w_frame", "force_pts_pg"),
+        ]:
+            partials[out_name, "Mach_number"] = dbeta_dM * inputs[in_name][:, 1:].flatten()
+
+        if rotational:
+            # d(B^2)/dM = 2 * B * dB/dM
+            dfact_rot_dM = np.array([2 * betaPG * dbeta_dM, dbeta_dM, dbeta_dM])
+            rot_vel = inputs["rotational_velocities_w_frame"]
+            partials["rotational_velocities_pg", "Mach_number"] = (rot_vel * dfact_rot_dM).flatten()
+
+        for surface in self.options["surfaces"]:
+            name = surface["name"]
+            mesh = inputs["{}_def_mesh_w_frame".format(name)]
+            partials["{}_def_mesh_pg".format(name), "Mach_number"] = dbeta_dM * mesh[:, :, 1:].flatten()
+            normals = inputs["{}_normals_w_frame".format(name)]
+            partials["{}_normals_pg".format(name), "Mach_number"] = dbeta_dM * normals[:, :, 0].flatten()
+
         for surface in self.options["surfaces"]:
             mesh = surface["mesh"]
             nx = mesh.shape[0]
@@ -267,11 +311,6 @@ class ScaleFromPrandtlGlauert(om.ExplicitComponent):
     def setup(self):
         self.add_input("Mach_number", val=0.0, tags=["mphys_input"])
 
-        # We'll compute all of sensitivities associated with Mach number through
-        # complex-step. Since it's a scalar this is pretty cheap.
-        self.declare_partials("*", "Mach_number", method="cs")
-        self.set_check_partial_options(wrt="Mach_number", method="fd", step=1e-8)
-
         for surface in self.options["surfaces"]:
             mesh = surface["mesh"]
             nx = mesh.shape[0]
@@ -288,6 +327,7 @@ class ScaleFromPrandtlGlauert(om.ExplicitComponent):
             row_col = np.arange(3 * nn)
 
             self.declare_partials(of_name, wrt_name, rows=row_col, cols=row_col)
+            self.declare_partials(of_name, "Mach_number")
 
     def compute(self, inputs, outputs):
         M = inputs["Mach_number"]
@@ -311,6 +351,10 @@ class ScaleFromPrandtlGlauert(om.ExplicitComponent):
         term2 = 1.0 / betaPG**3
         fact = np.array([term1, term2, term2], M.dtype).flatten()
 
+        # d(B^-n)/dM = -n * B^-(n+1) * dB/dM, with dB/dM = -M/B
+        dbeta_dM = -M.item() / betaPG.item()
+        dfact_dM = np.array([-4.0 * term1.item(), -3.0 * term2.item(), -3.0 * term2.item()]) / betaPG.item() * dbeta_dM
+
         for surface in self.options["surfaces"]:
             mesh = surface["mesh"]
             nx = mesh.shape[0]
@@ -322,3 +366,4 @@ class ScaleFromPrandtlGlauert(om.ExplicitComponent):
 
             nn = (nx - 1) * (ny - 1)
             partials[of_name, wrt_name] = np.tile(fact, nn)
+            partials[of_name, "Mach_number"] = (inputs[wrt_name] * dfact_dM).flatten()

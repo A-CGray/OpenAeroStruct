@@ -1,13 +1,18 @@
 import unittest
 
 import numpy as np
+from hypothesis import given, settings, strategies as st
 
 import openmdao.api as om
 from openmdao.utils.assert_utils import assert_check_partials
 
 from openaerostruct.aerodynamics.pg_scale import ScaleFromPrandtlGlauert, ScaleToPrandtlGlauert
 from openaerostruct.aerodynamics.pg_wind_rotation import RotateFromWindFrame, RotateToWindFrame
-from openaerostruct.utils.testing import get_default_surfaces
+from openaerostruct.utils.testing import check_partials_at_inputs, get_default_surfaces
+
+ANGLES = st.floats(min_value=-np.pi / 2, max_value=np.pi / 2, allow_nan=False)
+MACH_NUMBERS = st.floats(min_value=0.0, max_value=0.95, allow_nan=False)
+SEEDS = st.integers(min_value=0, max_value=2**32 - 1)
 
 
 class Test(unittest.TestCase):
@@ -102,6 +107,60 @@ class Test(unittest.TestCase):
         check = prob.check_partials(compact_print=True, method="cs", step=1e-40)
 
         assert_check_partials(check, atol=1e-5, rtol=1e-5)
+
+
+class TestAnalyticPartials(unittest.TestCase):
+    @settings(max_examples=15, deadline=None)
+    @given(alpha=ANGLES, beta=ANGLES, seed=SEEDS, is_rotational=st.booleans())
+    def test_to_wind_partials_match_cs(self, alpha, beta, seed, is_rotational):
+        """
+        Given random geometry and arbitrary angles of attack and sideslip,
+        when the partials of RotateToWindFrame are checked against complex-step,
+        then all analytic partials, including those with respect to alpha and beta, match.
+        """
+        rng = np.random.default_rng(seed)
+        comp = RotateToWindFrame(surfaces=get_default_surfaces(), rotational=is_rotational)
+        check_partials_at_inputs(
+            comp, {"alpha": alpha, "beta": beta}, default_value_func=lambda shape: rng.normal(size=shape)
+        )
+
+    @settings(max_examples=15, deadline=None)
+    @given(alpha=ANGLES, beta=ANGLES, seed=SEEDS)
+    def test_from_wind_partials_match_cs(self, alpha, beta, seed):
+        """
+        Given random panel forces and arbitrary angles of attack and sideslip,
+        when the partials of RotateFromWindFrame are checked against complex-step,
+        then all analytic partials, including those with respect to alpha and beta, match.
+        """
+        rng = np.random.default_rng(seed)
+        comp = RotateFromWindFrame(surfaces=get_default_surfaces())
+        check_partials_at_inputs(
+            comp, {"alpha": alpha, "beta": beta}, default_value_func=lambda shape: rng.normal(size=shape)
+        )
+
+    @settings(max_examples=15, deadline=None)
+    @given(mach=MACH_NUMBERS, seed=SEEDS, is_rotational=st.booleans())
+    def test_scale_to_pg_partials_match_cs(self, mach, seed, is_rotational):
+        """
+        Given random geometry and a subsonic Mach number,
+        when the partials of ScaleToPrandtlGlauert are checked against complex-step,
+        then all analytic partials, including those with respect to the Mach number, match.
+        """
+        rng = np.random.default_rng(seed)
+        comp = ScaleToPrandtlGlauert(surfaces=get_default_surfaces(), rotational=is_rotational)
+        check_partials_at_inputs(comp, {"Mach_number": mach}, default_value_func=lambda shape: rng.normal(size=shape))
+
+    @settings(max_examples=15, deadline=None)
+    @given(mach=MACH_NUMBERS, seed=SEEDS)
+    def test_scale_from_pg_partials_match_cs(self, mach, seed):
+        """
+        Given random Prandtl-Glauert panel forces and a subsonic Mach number,
+        when the partials of ScaleFromPrandtlGlauert are checked against complex-step,
+        then all analytic partials, including those with respect to the Mach number, match.
+        """
+        rng = np.random.default_rng(seed)
+        comp = ScaleFromPrandtlGlauert(surfaces=get_default_surfaces())
+        check_partials_at_inputs(comp, {"Mach_number": mach}, default_value_func=lambda shape: rng.normal(size=shape))
 
 
 if __name__ == "__main__":
