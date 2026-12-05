@@ -170,6 +170,47 @@ def check_partials_at_inputs(comp, input_values, atol=1e-10, rtol=1e-10, method=
     return data
 
 
+def get_random_wingbox_stress_inputs(ny, rng, disp_scale=0.1):
+    """
+    Generate random but physically sensible inputs for the wingbox stress components (VonMisesWingbox and
+    TsaiWuWingbox): spanwise-ordered nodes with random sweep and dihedral, random displacements and rotations, and
+    positive cross-section properties.
+
+    Parameters
+    ----------
+    ny : int
+        Number of FEM nodes.
+    rng : numpy.random.Generator
+        Random number generator.
+    disp_scale : float
+        Scale of the random displacements, in m (rotations are scaled by disp_scale / 2).
+
+    Returns
+    -------
+    dict
+        Input values keyed by input name.
+    """
+    nodes = np.zeros((ny, 3))
+    nodes[:, 1] = np.cumsum(rng.uniform(0.5, 2.0, size=ny))
+    nodes[:, 0] = rng.uniform(-0.5, 0.5, size=ny)
+    nodes[:, 2] = rng.uniform(-0.2, 0.2, size=ny)
+    disp = np.zeros((ny, 6))
+    disp[:, :3] = disp_scale * rng.normal(size=(ny, 3))
+    disp[:, 3:] = 0.5 * disp_scale * rng.normal(size=(ny, 3))
+    return {
+        "nodes": nodes,
+        "disp": disp,
+        "Qz": rng.uniform(1e-3, 1e-2, size=ny - 1),
+        "J": rng.uniform(1e-4, 1e-3, size=ny - 1),
+        "A_enc": rng.uniform(0.05, 0.5, size=ny - 1),
+        "spar_thickness": rng.uniform(0.003, 0.02, size=ny - 1),
+        "htop": rng.uniform(0.05, 0.3, size=ny - 1),
+        "hbottom": rng.uniform(0.05, 0.3, size=ny - 1),
+        "hfront": rng.uniform(0.2, 1.0, size=ny - 1),
+        "hrear": rng.uniform(0.2, 1.0, size=ny - 1),
+    }
+
+
 def get_default_surfaces():
     # Create a dictionary to store options about the mesh
     mesh_dict = {"num_y": 7, "num_x": 2, "wing_type": "CRM", "symmetry": True, "num_twist_cp": 5}
