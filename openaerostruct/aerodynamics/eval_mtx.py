@@ -101,6 +101,35 @@ def _compute_semi_infinite_vortex_deriv(u, r, r_deriv):
     return (num_deriv * den - num * den_deriv) / den**2 / 4 / np.pi
 
 
+def _compute_semi_infinite_vortex_u_deriv(u, r, u_deriv):
+    """
+    Compute the directional derivative of _compute_semi_infinite_vortex(u, r) with respect to the vortex direction u.
+
+    Parameters
+    ----------
+    u : numpy array
+        Direction of the semi-infinite vortex, shape (..., 3).
+    r : numpy array
+        Vectors from the vortex start points to the evaluation points, shape (..., 3).
+    u_deriv : numpy array
+        Perturbation direction of u, same shape as u.
+
+    Returns
+    -------
+    numpy array
+        The derivative of the induced velocity in the direction u_deriv, shape (..., 3).
+    """
+    r_norm = compute_norm(r)
+    u_x_r = compute_cross(u, r)
+    u_d_r = compute_dot(u, r)
+
+    den = r_norm * (r_norm - u_d_r)
+    den_deriv = -r_norm * compute_dot(u_deriv, r)
+    num_deriv = compute_cross(u_deriv, r)
+
+    return (num_deriv * den - u_x_r * den_deriv) / den**2 / 4 / np.pi
+
+
 class EvalVelMtx(om.ExplicitComponent):
     """
     Computes the aerodynamic influence coefficient (AIC) matrix for the VLM
@@ -297,9 +326,10 @@ class EvalVelMtx(om.ExplicitComponent):
 
             self.declare_partials(vel_mtx_name, vectors_name, rows=rows, cols=cols)
 
-            # It's worth the cs cost here because alpha is just a scalar
-            self.declare_partials(vel_mtx_name, "alpha", method="cs")
-            self.set_check_partial_options(wrt="alpha", method="fd")
+            # alpha only affects the direction of the semi-infinite trailing vortices, which only contribute to the
+            # last chordwise row of panels
+            alpha_rows = vel_mtx_indices[:, -1, :, :].flatten()
+            self.declare_partials(vel_mtx_name, "alpha", rows=alpha_rows, cols=np.zeros_like(alpha_rows))
 
     def compute(self, inputs, outputs):
         surfaces = self.options["surfaces"]
@@ -429,6 +459,13 @@ class EvalVelMtx(om.ExplicitComponent):
 
             assembled_derivs = np.array([], int)
 
+            # Derivative of the trailing vortex direction with respect to alpha (in degrees)
+            u = np.einsum("ijk,l->ijkl", np.ones((num_eval_points, 1, ny_actual - 1)), np.array([cosa, 0, sina]))
+            u_deriv = np.einsum(
+                "ijk,l->ijkl", np.ones((num_eval_points, 1, ny_actual - 1)), np.pi / 180.0 * np.array([-sina, 0, cosa])
+            )
+            dvel_mtx_dalpha = np.zeros((num_eval_points, 1, ny - 1, 3))
+
             for i_surf, surface_to_compute in enumerate(surfaces_to_compute):
                 # vortex vertices:
                 #         A ----- B
@@ -437,8 +474,6 @@ class EvalVelMtx(om.ExplicitComponent):
                 #         D-------C
                 #
                 vortex_mult = vortex_mults[i_surf]
-
-                u = np.einsum("ijk,l->ijkl", np.ones((num_eval_points, 1, ny_actual - 1)), np.array([cosa, 0, sina]))
 
                 deriv_array = np.einsum("...,ij->...ij", np.ones((num_eval_points, nx - 1, ny_actual - 1)), np.eye(3))
                 trailing_array = np.einsum("...,ij->...ij", np.ones((num_eval_points, 1, ny_actual - 1)), np.eye(3))
@@ -475,6 +510,15 @@ class EvalVelMtx(om.ExplicitComponent):
                 derivs[3, :, -1:, :, :] -= _compute_semi_infinite_vortex_deriv(u, vert_D_last, trailing_array)
                 derivs[2, :, -1:, :, :] += _compute_semi_infinite_vortex_deriv(u, vert_C_last, trailing_array)
 
+                # The semi-infinite trailing vortices are the only terms that depend on alpha
+                dres2 = _compute_semi_infinite_vortex_u_deriv(u, vert_D_last, u_deriv)
+                dres3 = _compute_semi_infinite_vortex_u_deriv(u, vert_C_last, u_deriv)
+                dres = vortex_mult * (dres3 - dres2)
+                if surface["symmetry"]:
+                    dvel_mtx_dalpha += dres[:, :, : ny - 1, :] + dres[:, :, ny - 1 :, :][:, :, ::-1, :]
+                else:
+                    dvel_mtx_dalpha += dres
+
                 derivs = derivs * vortex_mult
                 for i in range(4):
                     if surface["symmetry"]:
@@ -489,3 +533,10 @@ class EvalVelMtx(om.ExplicitComponent):
                 assembled_derivs[first_repeated_index] += assembled_derivs[second_repeated_index].copy()
                 assembled_derivs = np.delete(assembled_derivs, second_repeated_index)
             partials[vel_mtx_name, vectors_name] = assembled_derivs
+
+            if surface["symmetry"]:
+                # If this is a right-hand symmetrical wing, we need to flip the "y" indexing
+                right_wing = abs(surface["mesh"][0, 0, 1]) < abs(surface["mesh"][0, -1, 1])
+                if right_wing:
+                    dvel_mtx_dalpha = dvel_mtx_dalpha[:, :, ::-1, :]
+            partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha.flatten()
