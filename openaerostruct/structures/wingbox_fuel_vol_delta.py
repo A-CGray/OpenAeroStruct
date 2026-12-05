@@ -3,10 +3,6 @@ import numpy as np
 import openmdao.api as om
 
 
-def norm(vec):
-    return np.sqrt(np.sum(vec**2))
-
-
 class WingboxFuelVolDelta(om.ExplicitComponent):
     """
     Create a constraint to ensure the wingbox has enough internal volume to
@@ -37,19 +33,17 @@ class WingboxFuelVolDelta(om.ExplicitComponent):
         self.add_input("fuel_vols", val=np.zeros((self.ny - 1)), units="m**3")
         self.add_output("fuel_vol_delta", val=0.0, units="m**3")
 
-        self.declare_partials("*", "*", method="cs")
+        # The output is linear in both inputs, so the partials are constant
+        self.symmetry_factor = 0.5 if self.surface["symmetry"] is True else 1.0
+        self.declare_partials("fuel_vol_delta", "fuel_vols", val=1.0)
+        self.declare_partials("fuel_vol_delta", "fuelburn", val=-self.symmetry_factor / self.surface["fuel_density"])
 
     def compute(self, inputs, outputs):
-        fuel_weight = inputs["fuelburn"]
-        reserves = self.surface["Wf_reserve"]
+        fuel_weight = self.symmetry_factor * inputs["fuelburn"]
+        reserves = self.symmetry_factor * self.surface["Wf_reserve"]
         fuel_density = self.surface["fuel_density"]
-        vols = inputs["fuel_vols"]
 
-        if self.surface["symmetry"] is True:
-            fuel_weight /= 2.0
-            reserves /= 2.0
-
-        sum_vols = np.sum(vols)
+        sum_vols = np.sum(inputs["fuel_vols"])
 
         # This is used for the fuel-volume constraint. It should be positive for fuel to fit.
         outputs["fuel_vol_delta"] = sum_vols - (fuel_weight + reserves) / fuel_density
