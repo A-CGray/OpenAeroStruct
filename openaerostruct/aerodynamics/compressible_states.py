@@ -5,12 +5,10 @@ Class definition for CompressibleVLMStates.
 import openmdao.api as om
 
 from openaerostruct.aerodynamics.collocation_points import CollocationPoints
-from openaerostruct.aerodynamics.eval_mtx import add_eval_vel_mtx_from_mesh
+from openaerostruct.aerodynamics.eval_mtx import add_eval_velocities_from_mesh, add_vlm_mtx_rhs_from_mesh
 from openaerostruct.aerodynamics.convert_velocity import ConvertVelocity
-from openaerostruct.aerodynamics.mtx_rhs import VLMMtxRHSComp
 from openaerostruct.aerodynamics.solve_matrix import SolveMatrix
 from openaerostruct.aerodynamics.horseshoe_circulations import HorseshoeCirculations
-from openaerostruct.aerodynamics.eval_velocities import EvalVelocities
 from openaerostruct.aerodynamics.mesh_point_forces import MeshPointForces
 from openaerostruct.aerodynamics.panel_forces import PanelForces
 from openaerostruct.aerodynamics.panel_forces_surf import PanelForcesSurf
@@ -45,15 +43,6 @@ class CompressibleVLMStates(om.Group):
     def setup(self):
         surfaces = self.options["surfaces"]
         rotational = self.options["rotational"]
-
-        num_collocation_points = 0
-        for surface in surfaces:
-            mesh = surface["mesh"]
-            nx = mesh.shape[0]
-            ny = mesh.shape[1]
-            num_collocation_points += (ny - 1) * (nx - 1)
-
-        num_force_points = num_collocation_points
 
         # ----------------------------------------------------------------
         # Step 0: Need to calculate a few things prior to transformation.
@@ -114,13 +103,6 @@ class CompressibleVLMStates(om.Group):
         indep_var_comp.add_output("beta_pg", val=0.0, units="deg")
         self.add_subsystem("pg_frame", indep_var_comp)
 
-        # Construct matrix based on rings, not horseshoes, from the vectors from the mesh points to the collocation points
-        add_eval_vel_mtx_from_mesh(
-            self, "mtx_assy", surfaces, num_collocation_points, "coll_pts", promotes_inputs=["coll_pts"]
-        )
-
-        self.connect("pg_frame.alpha_pg", "mtx_assy.alpha")
-
         # Convert freestream velocity to array of velocities
         # Note, don't want to promote Alpha or Beta here because we are in the transformed system.
         prom_in = ["v"]
@@ -136,13 +118,12 @@ class CompressibleVLMStates(om.Group):
         self.connect("pg_frame.alpha_pg", "convert_velocity.alpha")
         self.connect("pg_frame.beta_pg", "convert_velocity.beta")
 
-        # Construct RHS and full matrix of system
-        self.add_subsystem(
-            "mtx_rhs",
-            VLMMtxRHSComp(surfaces=surfaces),
-            promotes_inputs=["freestream_velocities", "*coll_pts_vel_mtx"],
-            promotes_outputs=["*"],
-        )
+        # Construct RHS and full matrix of system, with the matrix based on rings, not horseshoes, computed from the
+        # vectors from the mesh points to the collocation points
+        # Note, don't want to promote Alpha or the normals here because we are in the transformed system.
+        add_vlm_mtx_rhs_from_mesh(self, "mtx_rhs", surfaces, promotes_inputs=["coll_pts", "freestream_velocities"])
+
+        self.connect("pg_frame.alpha_pg", "mtx_rhs.alpha")
 
         # Solve Mtx RHS to get ring circs
         self.add_subsystem(
@@ -157,21 +138,14 @@ class CompressibleVLMStates(om.Group):
             promotes_outputs=["*"],
         )
 
-        # Set up force mtx from the vectors from the mesh points to the force points
+        # Get the velocities at the force points induced by the horseshoe circulations, computed from the vectors from
+        # the mesh points to the force points
         # Note, don't want to promote Alpha here because we are in the transformed system.
-        add_eval_vel_mtx_from_mesh(
-            self, "mtx_assy_forces", surfaces, num_force_points, "force_pts", promotes_inputs=["force_pts"]
+        add_eval_velocities_from_mesh(
+            self, "eval_velocities", surfaces, promotes_inputs=["force_pts", "freestream_velocities", "circulations"]
         )
 
-        self.connect("pg_frame.alpha_pg", "mtx_assy_forces.alpha")
-
-        # Multiply by horseshoe circs to get velocities
-        self.add_subsystem(
-            "eval_velocities",
-            EvalVelocities(surfaces=surfaces, num_eval_points=num_force_points, eval_name="force_pts"),
-            promotes_inputs=["*"],
-            promotes_outputs=["*"],
-        )
+        self.connect("pg_frame.alpha_pg", "eval_velocities.alpha")
 
         # Get sectional panel forces
         self.add_subsystem(

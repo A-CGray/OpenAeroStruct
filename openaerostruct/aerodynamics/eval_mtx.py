@@ -3,9 +3,15 @@ import numpy as np
 import openmdao.api as om
 from scipy.sparse import csc_matrix
 
+from openaerostruct.utils.sparse import declare_csc_partials, set_csc_partials
+
 
 tol = 1e-10
 FOUR_PI = 4.0 * np.pi
+
+# Offsets of the nodes A, B, C and D of each vortex ring from its (i, j) node
+RING_NODE_I_OFFSETS = np.array([0, 0, 1, 1])
+RING_NODE_J_OFFSETS = np.array([1, 0, 0, 1])
 
 
 def _split_components(array):
@@ -456,13 +462,94 @@ def _get_actual_mesh_size(surface):
     return nx_actual, ny_actual
 
 
+def _get_panel_j_map(surface):
+    """
+    Get the spanwise index of the vel_mtx panel that each ring of the vortex lattice of a surface contributes to.
+
+    For symmetric surfaces, the rings of the mirrored half contribute to the vel_mtx entries of their real counterparts.
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+
+    Returns
+    -------
+    numpy array of int
+        For each spanwise ring index j of the vortex lattice, the spanwise panel index in the vel_mtx.
+    """
+    ny = surface["mesh"].shape[1]
+    _, ny_actual = _get_actual_mesh_size(surface)
+    ring_j = np.arange(ny_actual - 1)
+    if not surface["symmetry"]:
+        return ring_j
+    panel_j = np.where(ring_j < ny - 1, ring_j, 2 * (ny - 1) - 1 - ring_j)
+    if _is_right_wing(surface):
+        panel_j = ny - 2 - panel_j
+    return panel_j
+
+
+def _get_ring_jacobian_index_grids(surface, num_eval_points, num_output_components=3):
+    """
+    Get the indices that each ring Jacobian entry corresponds to.
+
+    The ring Jacobian entries are ordered as the arrays returned by _compute_ring_jacobians, stacked over the real
+    surface and its ground-plane mirror image (if any): [surface, node (A, B, C, D), eval point, i, j, a, b], where j
+    runs over the rings of the real and the mirrored halves for symmetric surfaces, a is the velocity component and b
+    the vortex mesh coordinate.
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+    num_eval_points : int
+        Number of evaluation points.
+    num_output_components : int
+        Size of the velocity component axis a. Use 1 for ring Jacobians that have been contracted over a.
+
+    Returns
+    -------
+    dict of numpy array of int
+        Flattened arrays, one entry per ring Jacobian entry, of the evaluation point index ("eval"), the panel index
+        within the surface ("panel"), the velocity component ("a"), the vortex mesh coordinate ("b"), and the
+        flattened index of the vortex mesh coordinate within the [nx_actual, ny_actual, 3] vortex mesh ("node").
+    """
+    nx, ny = surface["mesh"].shape[:2]
+    nx_actual, ny_actual = _get_actual_mesh_size(surface)
+    num_surfaces_to_compute = nx_actual // nx
+
+    surf_idx, vertex_idx, eval_idx, i_idx, j_idx, a_idx, b_idx = np.meshgrid(
+        np.arange(num_surfaces_to_compute),
+        np.arange(4),
+        np.arange(num_eval_points),
+        np.arange(nx - 1),
+        np.arange(ny_actual - 1),
+        np.arange(num_output_components),
+        np.arange(3),
+        indexing="ij",
+        sparse=True,
+    )
+
+    # Offsets of nodes A, B, C and D from the (i, j) node of each ring
+    node_i = surf_idx * nx + i_idx + RING_NODE_I_OFFSETS[vertex_idx]
+    node_j = j_idx + RING_NODE_J_OFFSETS[vertex_idx]
+    panel = i_idx * (ny - 1) + _get_panel_j_map(surface)[j_idx]
+
+    shape = np.broadcast_shapes(node_i.shape, node_j.shape, eval_idx.shape, a_idx.shape, b_idx.shape)
+    return {
+        "eval": np.broadcast_to(eval_idx, shape).ravel(),
+        "panel": np.broadcast_to(panel, shape).ravel(),
+        "a": np.broadcast_to(a_idx, shape).ravel(),
+        "b": np.broadcast_to(b_idx, shape).ravel(),
+        "node": np.broadcast_to((node_i * ny_actual + node_j) * 3 + b_idx, shape).ravel(),
+    }
+
+
 def _get_ring_jacobian_indices(surface, num_eval_points):
     """
     Get the indices of the vel_mtx entry and of the vortex mesh node that each ring Jacobian entry corresponds to.
 
-    The ring Jacobian entries are ordered as the arrays returned by _compute_ring_jacobians, stacked over the real
-    surface and its ground-plane mirror image (if any): [surface, node (A, B, C, D), eval point, i, j, a, b], where j
-    runs over the panels of the real and the mirrored halves for symmetric surfaces.
+    See _get_ring_jacobian_index_grids for the ordering of the ring Jacobian entries.
 
     Parameters
     ----------
@@ -482,41 +569,9 @@ def _get_ring_jacobian_indices(surface, num_eval_points):
         Jacobian entry.
     """
     nx, ny = surface["mesh"].shape[:2]
-    nx_actual, ny_actual = _get_actual_mesh_size(surface)
-    num_surfaces_to_compute = nx_actual // nx
-    num_ring_cols = ny_actual - 1
-
-    surf_idx, vertex_idx, eval_idx, i_idx, j_idx, a_idx, b_idx = np.meshgrid(
-        np.arange(num_surfaces_to_compute),
-        np.arange(4),
-        np.arange(num_eval_points),
-        np.arange(nx - 1),
-        np.arange(num_ring_cols),
-        np.arange(3),
-        np.arange(3),
-        indexing="ij",
-        sparse=True,
-    )
-
-    # Offsets of nodes A, B, C and D from the (i, j) node of each ring
-    node_i_offsets = np.array([0, 0, 1, 1])[vertex_idx]
-    node_j_offsets = np.array([1, 0, 0, 1])[vertex_idx]
-    node_i = surf_idx * nx + i_idx + node_i_offsets
-    node_j = j_idx + node_j_offsets
-
-    # The mirrored panels of a symmetric surface contribute to the vel_mtx entry of their real counterparts
-    if surface["symmetry"]:
-        panel_j = np.where(j_idx < ny - 1, j_idx, 2 * (ny - 1) - 1 - j_idx)
-        if _is_right_wing(surface):
-            panel_j = ny - 2 - panel_j
-    else:
-        panel_j = j_idx
-
-    shape = np.broadcast_shapes(node_i.shape, node_j.shape, eval_idx.shape, a_idx.shape, b_idx.shape)
-    rows = np.broadcast_to(((eval_idx * (nx - 1) + i_idx) * (ny - 1) + panel_j) * 3 + a_idx, shape).ravel()
-    eval_indices = np.broadcast_to(eval_idx, shape).ravel()
-    node_indices = np.broadcast_to((node_i * ny_actual + node_j) * 3 + b_idx, shape).ravel()
-    return rows, eval_indices, node_indices
+    grids = _get_ring_jacobian_index_grids(surface, num_eval_points)
+    rows = (grids["eval"] * (nx - 1) * (ny - 1) + grids["panel"]) * 3 + grids["a"]
+    return rows, grids["eval"], grids["node"]
 
 
 def is_half_vortex_mesh_input(surface):
@@ -589,6 +644,108 @@ def _get_full_mesh_node_map(surface):
     return half_j, is_mirrored
 
 
+def _get_vortex_mesh_input_size(surface):
+    """
+    Get the size of the vortex mesh input of EvalVelMtxFromMesh and the fused AIC components for a surface.
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+
+    Returns
+    -------
+    tuple of int
+        Shape of the vortex mesh input.
+    """
+    nx, ny = surface["mesh"].shape[:2]
+    if is_half_vortex_mesh_input(surface):
+        return (nx, ny, 3)
+    nx_actual, ny_actual = _get_actual_mesh_size(surface)
+    return (nx_actual, ny_actual, 3)
+
+
+def _map_ring_jacobian_to_mesh_input(surface, node_indices):
+    """
+    Map ring Jacobian entries, which are derivatives with respect to the vectors from the vortex mesh nodes to the
+    evaluation points, to derivatives with respect to the vortex mesh input.
+
+    The vectors are eval_point - mesh_node, so the derivatives are negated. For half vortex mesh inputs, the nodes of
+    the mirrored half map to the real half nodes they are reflections of, with the y coordinate negated.
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+    node_indices : numpy array of int
+        Flattened index of the coordinate within the full [nx_actual, ny_actual, 3] vortex mesh of each entry.
+
+    Returns
+    -------
+    cols : numpy array of int
+        Flattened index of the coordinate within the vortex mesh input of each entry.
+    signs : numpy array
+        Factor to apply to each ring Jacobian entry.
+    """
+    nx_actual, ny_actual = _get_actual_mesh_size(surface)
+    if not is_half_vortex_mesh_input(surface):
+        return node_indices, -np.ones(node_indices.size)
+
+    nx, ny = surface["mesh"].shape[:2]
+    half_j, is_mirrored = _get_full_mesh_node_map(surface)
+    node_i, node_j, coord = np.unravel_index(node_indices, (nx_actual, ny_actual, 3))
+    cols = np.ravel_multi_index((node_i, half_j[node_j], coord), (nx, ny, 3))
+    signs = np.where(is_mirrored[node_j] & (coord == 1), 1.0, -1.0)
+    return cols, signs
+
+
+def _build_full_vortex_mesh(surface, mesh):
+    """
+    Build the full vortex mesh of a surface from its vortex mesh input (see is_half_vortex_mesh_input).
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+    mesh : numpy array
+        The vortex mesh input.
+
+    Returns
+    -------
+    numpy array[nx_actual, ny_actual, 3]
+        The full vortex mesh.
+    """
+    if not is_half_vortex_mesh_input(surface):
+        return mesh
+    half_j, is_mirrored = _get_full_mesh_node_map(surface)
+    # np.take keeps the mesh C-contiguous, which the vortex kernels are much faster with
+    full_mesh = np.take(mesh, half_j, axis=1)
+    full_mesh[:, is_mirrored, 1] *= -1.0
+    return full_mesh
+
+
+def _compute_vectors_from_mesh(surface, mesh, eval_points):
+    """
+    Compute the components of the vectors from the full vortex mesh nodes of a surface to the evaluation points.
+
+    Parameters
+    ----------
+    surface : dict
+        Surface dictionary.
+    mesh : numpy array
+        The vortex mesh input (see is_half_vortex_mesh_input).
+    eval_points : numpy array[num_eval_points, 3]
+        The evaluation points.
+
+    Returns
+    -------
+    tuple of numpy array[num_eval_points, nx_actual, ny_actual]
+        Components of the vectors.
+    """
+    full_mesh = _build_full_vortex_mesh(surface, mesh)
+    return tuple(eval_points[:, np.newaxis, np.newaxis, ii] - full_mesh[np.newaxis, :, :, ii] for ii in range(3))
+
+
 class _EvalVelMtxBase(om.ExplicitComponent):
     """
     Base class for the components that compute the aerodynamic influence coefficient (AIC) matrices of the VLM.
@@ -600,26 +757,9 @@ class _EvalVelMtxBase(om.ExplicitComponent):
 
     def initialize(self):
         self.options.declare("surfaces", types=list)
-        self.options.declare("eval_name", types=str)
-        self.options.declare("num_eval_points", types=int)
 
         # (of, wrt, entry_indices, sign, csc_structure) for each Jacobian declared by _declare_ring_partials
         self._ring_partials = []
-
-    def _setup_alpha_partials(self, surface, vel_mtx_name):
-        """
-        Declare the partials of a vel_mtx with respect to alpha.
-
-        alpha only affects the direction of the semi-infinite trailing vortices, which only contribute to the last
-        chordwise row of panels.
-        """
-        nx, ny = surface["mesh"].shape[:2]
-        num_eval_points = self.options["num_eval_points"]
-        vel_mtx_indices = np.arange(num_eval_points * (nx - 1) * (ny - 1) * 3).reshape(
-            (num_eval_points, nx - 1, ny - 1, 3)
-        )
-        alpha_rows = vel_mtx_indices[:, -1, :, :].flatten()
-        self.declare_partials(vel_mtx_name, "alpha", rows=alpha_rows, cols=np.zeros_like(alpha_rows))
 
     def _declare_ring_partials(self, of, wrt, rows, cols, shape, sign):
         """
@@ -650,15 +790,17 @@ class _EvalVelMtxBase(om.ExplicitComponent):
 
         self._ring_partials.append((of, wrt, entry_indices, sign, (jac.indices, jac.indptr, shape)))
 
-    def _set_ring_partials(self, partials, of, ring_jacobians):
+    def _set_ring_partials(self, partials, of, ring_jacobians, wrt=None):
         """
-        Set the Jacobians declared with _declare_ring_partials for an output from the ring Jacobian entries.
+        Set the Jacobians declared with _declare_ring_partials for an output (and optionally an input) from the ring
+        Jacobian entries.
         """
-        for jac_of, wrt, entry_indices, sign, (indices, indptr, shape) in self._ring_partials:
-            if jac_of != of:
+        ring_jacobians = np.ravel(ring_jacobians)
+        for jac_of, jac_wrt, entry_indices, sign, (indices, indptr, shape) in self._ring_partials:
+            if jac_of != of or (wrt is not None and jac_wrt != wrt):
                 continue
             jac_data = np.bincount(entry_indices, ring_jacobians * sign, minlength=indices.size)
-            partials[of, wrt] = csc_matrix((jac_data, indices, indptr), shape=shape)
+            partials[of, jac_wrt] = csc_matrix((jac_data, indices, indptr), shape=shape)
 
     def _compute_vel_mtx(self, surface, r, alpha):
         """
@@ -714,10 +856,10 @@ class _EvalVelMtxBase(om.ExplicitComponent):
 
         Returns
         -------
-        ring_jacobians : numpy array
-            Flattened ring Jacobian entries, ordered as described in _get_ring_jacobian_indices.
-        dvel_mtx_dalpha : numpy array
-            Flattened derivative of the vel_mtx with respect to alpha, for the last row of panels.
+        ring_jacobians : numpy array[num_surfaces_to_compute, 4, num_eval_points, nx - 1, ny_actual - 1, 3, 3]
+            Ring Jacobian entries, ordered as described in _get_ring_jacobian_index_grids.
+        dvel_mtx_dalpha : numpy array[num_eval_points, ny - 1, 3]
+            Derivative of the vel_mtx with respect to alpha, for the last row of panels.
         """
         nx, ny = surface["mesh"].shape[:2]
         cosa = np.cos(alpha * np.pi / 180.0)
@@ -743,7 +885,7 @@ class _EvalVelMtxBase(om.ExplicitComponent):
             derivs = _compute_ring_jacobians(surface_to_compute, u)
             if vortex_mult != 1.0:
                 derivs *= vortex_mult
-            ring_jacobians.append(derivs.ravel())
+            ring_jacobians.append(derivs)
 
             # The semi-infinite trailing vortices are the only terms that depend on alpha
             trailing_r = _slice_components(surface_to_compute, (slice(None), -1))
@@ -758,7 +900,7 @@ class _EvalVelMtxBase(om.ExplicitComponent):
             if _is_right_wing(surface):
                 dvel_mtx_dalpha = dvel_mtx_dalpha[:, ::-1, :]
 
-        return np.concatenate(ring_jacobians), dvel_mtx_dalpha.ravel()
+        return np.stack(ring_jacobians), dvel_mtx_dalpha
 
 
 class EvalVelMtx(_EvalVelMtxBase):
@@ -813,6 +955,11 @@ class EvalVelMtx(_EvalVelMtxBase):
         combination of surface name and evaluation points name.
     """
 
+    def initialize(self):
+        super().initialize()
+        self.options.declare("eval_name", types=str)
+        self.options.declare("num_eval_points", types=int)
+
     def setup(self):
         surfaces = self.options["surfaces"]
         eval_name = self.options["eval_name"]
@@ -845,7 +992,7 @@ class EvalVelMtx(_EvalVelMtxBase):
                 (vel_mtx_size, num_eval_points * mesh_size),
                 1.0,
             )
-            self._setup_alpha_partials(surface, vel_mtx_name)
+            _declare_alpha_partials(self, surface, vel_mtx_name, num_eval_points)
 
     def compute(self, inputs, outputs):
         eval_name = self.options["eval_name"]
@@ -869,7 +1016,20 @@ class EvalVelMtx(_EvalVelMtxBase):
                 surface, _split_components(inputs[vectors_name]), alpha
             )
             self._set_ring_partials(partials, vel_mtx_name, ring_jacobians)
-            partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha
+            partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha.ravel()
+
+
+def _declare_alpha_partials(component, surface, vel_mtx_name, num_eval_points):
+    """
+    Declare the partials of a vel_mtx with respect to alpha.
+
+    alpha only affects the direction of the semi-infinite trailing vortices, which only contribute to the last
+    chordwise row of panels.
+    """
+    nx, ny = surface["mesh"].shape[:2]
+    vel_mtx_indices = np.arange(num_eval_points * (nx - 1) * (ny - 1) * 3).reshape((num_eval_points, nx - 1, ny - 1, 3))
+    alpha_rows = vel_mtx_indices[:, -1, :, :].flatten()
+    component.declare_partials(vel_mtx_name, "alpha", rows=alpha_rows, cols=np.zeros_like(alpha_rows))
 
 
 class EvalVelMtxFromMesh(_EvalVelMtxBase):
@@ -899,6 +1059,11 @@ class EvalVelMtxFromMesh(_EvalVelMtxBase):
         The AIC matrix for each lifting surface and evaluation points name.
     """
 
+    def initialize(self):
+        super().initialize()
+        self.options.declare("eval_name", types=str)
+        self.options.declare("num_eval_points", types=int)
+
     def setup(self):
         surfaces = self.options["surfaces"]
         eval_name = self.options["eval_name"]
@@ -911,34 +1076,20 @@ class EvalVelMtxFromMesh(_EvalVelMtxBase):
         for surface in surfaces:
             nx, ny = surface["mesh"].shape[:2]
             name = surface["name"]
-            nx_actual, ny_actual = _get_actual_mesh_size(surface)
-
             mesh_name = name + "_vortex_mesh"
             vel_mtx_name = "{}_{}_vel_mtx".format(name, eval_name)
+            mesh_shape = _get_vortex_mesh_input_size(surface)
 
+            self.add_input(mesh_name, val=np.zeros(mesh_shape), units="m")
             self.add_output(vel_mtx_name, shape=(num_eval_points, nx - 1, ny - 1, 3), units="1/m")
 
-            # The vectors from the vortex mesh nodes to the evaluation points are eval_point - mesh_node, so the
-            # derivatives with respect to the mesh nodes are the negated ring Jacobians, and those with respect to the
-            # evaluation points are the ring Jacobians summed over the nodes.
+            # The derivatives with respect to the evaluation points are the ring Jacobians summed over the nodes.
             rows, eval_indices, node_indices = _get_ring_jacobian_indices(surface, num_eval_points)
             vel_mtx_size = num_eval_points * (nx - 1) * (ny - 1) * 3
-            if is_half_vortex_mesh_input(surface):
-                # Map each full vortex mesh coordinate to the real half coordinate it is a reflection of, where
-                # the reflection negates the y coordinate.
-                self.add_input(mesh_name, val=np.zeros((nx, ny, 3)), units="m")
-                half_j, is_mirrored = _get_full_mesh_node_map(surface)
-                node_i, node_j, coord = np.unravel_index(node_indices, (nx, ny_actual, 3))
-                mesh_cols = np.ravel_multi_index((node_i, half_j[node_j], coord), (nx, ny, 3))
-                mesh_signs = np.where(is_mirrored[node_j] & (coord == 1), 1.0, -1.0)
-                self._declare_ring_partials(
-                    vel_mtx_name, mesh_name, rows, mesh_cols, (vel_mtx_size, nx * ny * 3), mesh_signs
-                )
-            else:
-                self.add_input(mesh_name, val=np.zeros((nx_actual, ny_actual, 3)), units="m")
-                self._declare_ring_partials(
-                    vel_mtx_name, mesh_name, rows, node_indices, (vel_mtx_size, nx_actual * ny_actual * 3), -1.0
-                )
+            mesh_cols, mesh_signs = _map_ring_jacobian_to_mesh_input(surface, node_indices)
+            self._declare_ring_partials(
+                vel_mtx_name, mesh_name, rows, mesh_cols, (vel_mtx_size, int(np.prod(mesh_shape))), mesh_signs
+            )
             self._declare_ring_partials(
                 vel_mtx_name,
                 eval_name,
@@ -947,20 +1098,14 @@ class EvalVelMtxFromMesh(_EvalVelMtxBase):
                 (vel_mtx_size, num_eval_points * 3),
                 1.0,
             )
-            self._setup_alpha_partials(surface, vel_mtx_name)
+            _declare_alpha_partials(self, surface, vel_mtx_name, num_eval_points)
 
     def _compute_vectors(self, inputs, surface):
         """
         Compute the components of the vectors from the vortex mesh nodes of a surface to the evaluation points.
         """
-        eval_points = inputs[self.options["eval_name"]]
         mesh = inputs[surface["name"] + "_vortex_mesh"]
-        if is_half_vortex_mesh_input(surface):
-            half_j, is_mirrored = _get_full_mesh_node_map(surface)
-            # np.take keeps the mesh C-contiguous, which the vortex kernels are much faster with
-            mesh = np.take(mesh, half_j, axis=1)
-            mesh[:, is_mirrored, 1] *= -1.0
-        return tuple(eval_points[:, np.newaxis, np.newaxis, ii] - mesh[np.newaxis, :, :, ii] for ii in range(3))
+        return _compute_vectors_from_mesh(surface, mesh, inputs[self.options["eval_name"]])
 
     def compute(self, inputs, outputs):
         eval_name = self.options["eval_name"]
@@ -979,7 +1124,366 @@ class EvalVelMtxFromMesh(_EvalVelMtxBase):
             vectors = self._compute_vectors(inputs, surface)
             ring_jacobians, dvel_mtx_dalpha = self._compute_vel_mtx_partials(surface, vectors, alpha)
             self._set_ring_partials(partials, vel_mtx_name, ring_jacobians)
-            partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha
+            partials[vel_mtx_name, "alpha"] = dvel_mtx_dalpha.ravel()
+
+
+def _get_surface_panel_offsets(surfaces):
+    """
+    Get the index of the first panel of each surface in the VLM system, and the total number of panels.
+
+    Parameters
+    ----------
+    surfaces : list of dict
+        Surface dictionaries.
+
+    Returns
+    -------
+    offsets : list of int
+        Index of the first panel of each surface.
+    system_size : int
+        Total number of panels.
+    """
+    offsets = []
+    system_size = 0
+    for surface in surfaces:
+        nx, ny = surface["mesh"].shape[:2]
+        offsets.append(system_size)
+        system_size += (nx - 1) * (ny - 1)
+    return offsets, system_size
+
+
+class VLMMtxRHSFromMesh(_EvalVelMtxBase):
+    """
+    Computes the VLM AIC matrix and right-hand side directly from the vortex meshes, the collocation points and the
+    panel normals.
+
+    This is equivalent to an EvalVelMtxFromMesh component (with the collocation points as evaluation points) followed
+    by a VLMMtxRHSComp component, but it does not store the vel_mtx arrays as OpenMDAO variables, and its partials
+    with respect to the vortex meshes are three times sparser than those of the vel_mtx.
+
+    Parameters
+    ----------
+    alpha : float
+        The angle of attack for the aircraft (all lifting surfaces) in degrees.
+    coll_pts[system_size, 3] : numpy array
+        The collocation points of all lifting surfaces.
+    freestream_velocities[system_size, 3] : numpy array
+        The freestream velocities at the collocation points.
+    vortex_mesh[nx, ny, 3] : numpy array
+        The vortex mesh of each lifting surface (see EvalVelMtxFromMesh).
+    normals[nx-1, ny-1, 3] : numpy array
+        The normal vector of each panel of each lifting surface.
+
+    Returns
+    -------
+    mtx[system_size, system_size] : numpy array
+        The AIC matrix of the VLM linear system for the circulations, i.e. the normal velocity at each collocation
+        point induced by each unit-strength vortex ring.
+    rhs[system_size] : numpy array
+        The right-hand side of the VLM linear system, i.e. minus the normal freestream velocity at each collocation
+        point.
+    """
+
+    def setup(self):
+        surfaces = self.options["surfaces"]
+        self.panel_offsets, system_size = _get_surface_panel_offsets(surfaces)
+        self.system_size = system_size
+
+        self.add_input("alpha", val=1.0, units="deg", tags=["mphys_input"])
+        self.add_input("coll_pts", val=np.zeros((system_size, 3)), units="m")
+        self.add_input("freestream_velocities", shape=(system_size, 3), units="m/s")
+        self.add_output("mtx", shape=(system_size, system_size), units="1/m")
+        self.add_output("rhs", shape=system_size, units="m/s")
+        self._ring_partials = []
+
+        mtx_size = system_size * system_size
+        coll_pts_rows = []
+        coll_pts_cols = []
+        alpha_rows = []
+        self.normals_csc_structures = dict()
+        for surface, offset in zip(surfaces, self.panel_offsets):
+            nx, ny = surface["mesh"].shape[:2]
+            num_panels = (nx - 1) * (ny - 1)
+            name = surface["name"]
+            mesh_name = name + "_vortex_mesh"
+            normals_name = name + "_normals"
+            mesh_shape = _get_vortex_mesh_input_size(surface)
+
+            self.add_input(mesh_name, val=np.zeros(mesh_shape), units="m")
+            self.add_input(normals_name, shape=(nx - 1, ny - 1, 3))
+
+            # mtx[e, offset + p] = sum_a vel_mtx[e, p, a] * normals[e, a], so the vortex mesh and collocation point
+            # partials are the ring Jacobians contracted with the normals over the velocity components.
+            grids = _get_ring_jacobian_index_grids(surface, system_size, num_output_components=1)
+            rows = grids["eval"] * system_size + offset + grids["panel"]
+            mesh_cols, mesh_signs = _map_ring_jacobian_to_mesh_input(surface, grids["node"])
+            self._declare_ring_partials(
+                "mtx", mesh_name, rows, mesh_cols, (mtx_size, int(np.prod(mesh_shape))), mesh_signs
+            )
+            coll_pts_rows.append(rows)
+            coll_pts_cols.append(grids["eval"] * 3 + grids["b"])
+
+            # The alpha partials are nonzero for the last row of panels of each surface
+            panels = np.arange(num_panels).reshape((nx - 1, ny - 1))
+            alpha_rows.append((np.arange(system_size)[:, np.newaxis] * system_size + offset + panels[-1]).ravel())
+
+            # d mtx[e, :] / d normals[e] = vel_mtx[e, :, :] for the collocation points e of this surface
+            mtx_indices = np.arange(mtx_size).reshape((system_size, system_size))
+            normals_indices = np.arange(num_panels * 3).reshape((num_panels, 3))
+            self.normals_csc_structures[name] = declare_csc_partials(
+                self,
+                "mtx",
+                normals_name,
+                rows=np.broadcast_to(
+                    mtx_indices[offset : offset + num_panels, :, np.newaxis], (num_panels, system_size, 3)
+                ),
+                cols=np.broadcast_to(normals_indices[:, np.newaxis, :], (num_panels, system_size, 3)),
+                shape=(mtx_size, num_panels * 3),
+            )
+            self.declare_partials(
+                "rhs",
+                normals_name,
+                rows=np.repeat(np.arange(offset, offset + num_panels), 3),
+                cols=normals_indices.ravel(),
+            )
+
+        self._declare_ring_partials(
+            "mtx",
+            "coll_pts",
+            np.concatenate(coll_pts_rows),
+            np.concatenate(coll_pts_cols),
+            (mtx_size, system_size * 3),
+            1.0,
+        )
+        self.alpha_rows = np.concatenate(alpha_rows)
+        self.declare_partials("mtx", "alpha", rows=self.alpha_rows, cols=np.zeros_like(self.alpha_rows))
+        self.declare_partials(
+            "rhs", "freestream_velocities", rows=np.repeat(np.arange(system_size), 3), cols=np.arange(system_size * 3)
+        )
+
+    def _get_normals(self, inputs):
+        """
+        Get the normals of all the panels of all the surfaces.
+        """
+        return np.concatenate(
+            [inputs[surface["name"] + "_normals"].reshape((-1, 3)) for surface in self.options["surfaces"]]
+        )
+
+    def _compute_vel_mtx_all(self, inputs, surface):
+        """
+        Compute the vel_mtx of a surface, with the panels of the surface flattened, and the vectors used to compute it.
+        """
+        vectors = _compute_vectors_from_mesh(surface, inputs[surface["name"] + "_vortex_mesh"], inputs["coll_pts"])
+        vel_mtx = self._compute_vel_mtx(surface, vectors, inputs["alpha"][0])
+        return vel_mtx.reshape((self.system_size, -1, 3)), vectors
+
+    def compute(self, inputs, outputs):
+        normals = self._get_normals(inputs)
+        for surface, offset in zip(self.options["surfaces"], self.panel_offsets):
+            vel_mtx, _ = self._compute_vel_mtx_all(inputs, surface)
+            outputs["mtx"][:, offset : offset + vel_mtx.shape[1]] = np.einsum("epa,ea->ep", vel_mtx, normals)
+        outputs["rhs"] = -np.einsum("ea,ea->e", inputs["freestream_velocities"], normals)
+
+    def compute_partials(self, inputs, partials):
+        system_size = self.system_size
+        alpha = inputs["alpha"][0]
+        normals = self._get_normals(inputs)
+
+        coll_pts_ring_jacobians = []
+        dmtx_dalpha = []
+        vel_mtx_all = np.empty((system_size, system_size, 3))
+        for surface, offset in zip(self.options["surfaces"], self.panel_offsets):
+            name = surface["name"]
+            vel_mtx, vectors = self._compute_vel_mtx_all(inputs, surface)
+            vel_mtx_all[:, offset : offset + vel_mtx.shape[1]] = vel_mtx
+            ring_jacobians, dvel_mtx_dalpha = self._compute_vel_mtx_partials(surface, vectors, alpha)
+
+            # Contract the ring Jacobians with the normals of the evaluation points over the velocity components
+            ring_jacobians = np.einsum("svexyab,ea->svexyb", ring_jacobians, normals)
+            self._set_ring_partials(partials, "mtx", ring_jacobians, wrt=name + "_vortex_mesh")
+            coll_pts_ring_jacobians.append(ring_jacobians.ravel())
+            dmtx_dalpha.append(np.einsum("epa,ea->ep", dvel_mtx_dalpha, normals).ravel())
+
+        # d mtx[e, :] / d normals[e] = vel_mtx[e, :, :], for the collocation points e of each surface
+        for surface, offset in zip(self.options["surfaces"], self.panel_offsets):
+            name = surface["name"]
+            nx, ny = surface["mesh"].shape[:2]
+            num_panels = (nx - 1) * (ny - 1)
+            set_csc_partials(
+                partials,
+                "mtx",
+                name + "_normals",
+                self.normals_csc_structures[name],
+                vel_mtx_all[offset : offset + num_panels],
+            )
+            partials["rhs", name + "_normals"] = -inputs["freestream_velocities"][offset : offset + num_panels].ravel()
+
+        self._set_ring_partials(partials, "mtx", np.concatenate(coll_pts_ring_jacobians), wrt="coll_pts")
+        partials["mtx", "alpha"] = np.concatenate(dmtx_dalpha)
+        partials["rhs", "freestream_velocities"] = -normals.ravel()
+
+
+class EvalVelocitiesFromMesh(_EvalVelMtxBase):
+    """
+    Computes the velocities at the force points directly from the vortex meshes and the horseshoe circulations.
+
+    This is equivalent to an EvalVelMtxFromMesh component (with the force points as evaluation points) followed by an
+    EvalVelocities component, but it does not store the vel_mtx arrays as OpenMDAO variables, and its partials with
+    respect to the vortex meshes are dense blocks rather than much larger sparse matrices.
+
+    Parameters
+    ----------
+    alpha : float
+        The angle of attack for the aircraft (all lifting surfaces) in degrees.
+    force_pts[system_size, 3] : numpy array
+        The force points of all lifting surfaces.
+    freestream_velocities[system_size, 3] : numpy array
+        The freestream velocities at the force points.
+    circulations[system_size] : numpy array
+        The horseshoe vortex circulations.
+    vortex_mesh[nx, ny, 3] : numpy array
+        The vortex mesh of each lifting surface (see EvalVelMtxFromMesh).
+
+    Returns
+    -------
+    force_pts_velocities[system_size, 3] : numpy array
+        The sum of the freestream velocities and the velocities induced by the circulations at the force points.
+    """
+
+    def setup(self):
+        surfaces = self.options["surfaces"]
+        self.panel_offsets, system_size = _get_surface_panel_offsets(surfaces)
+        self.system_size = system_size
+
+        self.add_input("alpha", val=1.0, units="deg", tags=["mphys_input"])
+        self.add_input("force_pts", val=np.zeros((system_size, 3)), units="m")
+        self.add_input("freestream_velocities", shape=(system_size, 3), units="m/s")
+        self.add_input("circulations", shape=system_size, units="m**2/s", tags=["mphys_coupling"])
+        self.add_output("force_pts_velocities", shape=(system_size, 3), units="m/s")
+
+        self.panel_j_maps = dict()
+        for surface in surfaces:
+            mesh_name = surface["name"] + "_vortex_mesh"
+            self.add_input(mesh_name, val=np.zeros(_get_vortex_mesh_input_size(surface)), units="m")
+            self.panel_j_maps[surface["name"]] = _get_panel_j_map(surface)
+
+            # Every velocity depends on every vortex mesh node of every surface
+            self.declare_partials("force_pts_velocities", mesh_name)
+
+        # Each velocity only depends on its own force point, and on every circulation
+        velocity_indices = np.arange(system_size * 3).reshape((system_size, 3))
+        self.declare_partials(
+            "force_pts_velocities",
+            "force_pts",
+            rows=np.repeat(velocity_indices, 3, axis=1).ravel(),
+            cols=np.tile(velocity_indices, (1, 3)).ravel(),
+        )
+        self.declare_partials("force_pts_velocities", "circulations")
+        self.declare_partials("force_pts_velocities", "alpha")
+        self.declare_partials(
+            "force_pts_velocities",
+            "freestream_velocities",
+            val=1.0,
+            rows=np.arange(system_size * 3),
+            cols=np.arange(system_size * 3),
+        )
+
+    def _compute_vel_mtx_all(self, inputs, surface):
+        """
+        Compute the vel_mtx of a surface, with the panels of the surface flattened, and the vectors used to compute it.
+        """
+        vectors = _compute_vectors_from_mesh(surface, inputs[surface["name"] + "_vortex_mesh"], inputs["force_pts"])
+        vel_mtx = self._compute_vel_mtx(surface, vectors, inputs["alpha"][0])
+        return vel_mtx.reshape((self.system_size, -1, 3)), vectors
+
+    def compute(self, inputs, outputs):
+        circulations = inputs["circulations"]
+        velocities = inputs["freestream_velocities"].copy()
+        for surface, offset in zip(self.options["surfaces"], self.panel_offsets):
+            vel_mtx, _ = self._compute_vel_mtx_all(inputs, surface)
+            velocities += np.einsum("epa,p->ea", vel_mtx, circulations[offset : offset + vel_mtx.shape[1]])
+        outputs["force_pts_velocities"] = velocities
+
+    def compute_partials(self, inputs, partials):
+        system_size = self.system_size
+        alpha = inputs["alpha"][0]
+        circulations = inputs["circulations"]
+
+        dvel_dcirc = np.zeros((system_size, 3, system_size))
+        dvel_dalpha = np.zeros((system_size, 3))
+        dvel_dpts = np.zeros((system_size, 3, 3))
+        for surface, offset in zip(self.options["surfaces"], self.panel_offsets):
+            name = surface["name"]
+            nx, ny = surface["mesh"].shape[:2]
+            num_panels = (nx - 1) * (ny - 1)
+            nx_actual, ny_actual = _get_actual_mesh_size(surface)
+            surface_circulations = circulations[offset : offset + num_panels].reshape((nx - 1, ny - 1))
+
+            vel_mtx, vectors = self._compute_vel_mtx_all(inputs, surface)
+            ring_jacobians, dvel_mtx_dalpha = self._compute_vel_mtx_partials(surface, vectors, alpha)
+            dvel_dcirc[:, :, offset : offset + num_panels] = vel_mtx.transpose((0, 2, 1))
+            dvel_dalpha += np.einsum("epa,p->ea", dvel_mtx_dalpha, surface_circulations[-1])
+
+            # Weight each ring Jacobian by the circulation of the panel it contributes to, then sum the
+            # contributions of the rings to each node of the full vortex mesh.
+            ring_circulations = surface_circulations[:, self.panel_j_maps[name]]
+            ring_jacobians = (
+                ring_jacobians * ring_circulations[np.newaxis, np.newaxis, np.newaxis, :, :, np.newaxis, np.newaxis]
+            )
+            node_jacobians = np.zeros((system_size, nx_actual, ny_actual, 3, 3))
+            for surface_idx in range(ring_jacobians.shape[0]):
+                for vertex_idx in range(4):
+                    node_i = surface_idx * nx + RING_NODE_I_OFFSETS[vertex_idx]
+                    node_j = RING_NODE_J_OFFSETS[vertex_idx]
+                    node_jacobians[:, node_i : node_i + nx - 1, node_j : node_j + ny_actual - 1] += ring_jacobians[
+                        surface_idx, vertex_idx
+                    ]
+
+            # The vectors are force_point - mesh_node
+            dvel_dpts += node_jacobians.sum(axis=(1, 2))
+            node_jacobians *= -1.0
+            if is_half_vortex_mesh_input(surface):
+                # Add the derivatives with respect to the mirrored nodes to those of the real nodes they are
+                # reflections of, where the reflection negates the y coordinate.
+                half_j, is_mirrored = _get_full_mesh_node_map(surface)
+                node_jacobians[:, :, is_mirrored, :, 1] *= -1.0
+                half_jacobians = np.zeros((system_size, nx, ny, 3, 3))
+                half_jacobians[:, :, half_j[~is_mirrored]] += node_jacobians[:, :, ~is_mirrored]
+                half_jacobians[:, :, half_j[is_mirrored]] += node_jacobians[:, :, is_mirrored]
+                node_jacobians = half_jacobians
+
+            # [eval point, a, node coordinates]
+            partials["force_pts_velocities", name + "_vortex_mesh"] = node_jacobians.transpose((0, 3, 1, 2, 4)).reshape(
+                (system_size * 3, -1)
+            )
+
+        partials["force_pts_velocities", "circulations"] = dvel_dcirc.reshape((system_size * 3, system_size))
+        partials["force_pts_velocities", "alpha"] = dvel_dalpha.reshape((system_size * 3, 1))
+        partials["force_pts_velocities", "force_pts"] = dvel_dpts.ravel()
+
+
+def _add_vortex_mesh_component(group, subsystem_name, component, surfaces, promotes_inputs):
+    """
+    Add a component that takes vortex mesh inputs (see is_half_vortex_mesh_input) to a group, and connect it to the
+    promoted vortex meshes of the group.
+    """
+    full_mesh_names = []
+    for surface in surfaces:
+        if not is_half_vortex_mesh_input(surface):
+            full_mesh_names.append(surface["name"] + "_vortex_mesh")
+
+    group.add_subsystem(
+        subsystem_name, component, promotes_inputs=promotes_inputs + full_mesh_names, promotes_outputs=["*"]
+    )
+
+    for surface in surfaces:
+        if is_half_vortex_mesh_input(surface):
+            mesh_name = surface["name"] + "_vortex_mesh"
+            group.connect(
+                mesh_name,
+                "{}.{}".format(subsystem_name, mesh_name),
+                src_indices=get_half_vortex_mesh_src_indices(surface),
+            )
 
 
 def add_eval_vel_mtx_from_mesh(group, subsystem_name, surfaces, num_eval_points, eval_name, promotes_inputs):
@@ -1001,23 +1505,42 @@ def add_eval_vel_mtx_from_mesh(group, subsystem_name, surfaces, num_eval_points,
     promotes_inputs : list of str
         Inputs to promote, other than the vortex meshes.
     """
-    full_mesh_names = []
-    for surface in surfaces:
-        if not is_half_vortex_mesh_input(surface):
-            full_mesh_names.append(surface["name"] + "_vortex_mesh")
+    component = EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=num_eval_points, eval_name=eval_name)
+    _add_vortex_mesh_component(group, subsystem_name, component, surfaces, promotes_inputs)
 
-    group.add_subsystem(
-        subsystem_name,
-        EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=num_eval_points, eval_name=eval_name),
-        promotes_inputs=promotes_inputs + full_mesh_names,
-        promotes_outputs=["*"],
-    )
 
-    for surface in surfaces:
-        if is_half_vortex_mesh_input(surface):
-            mesh_name = surface["name"] + "_vortex_mesh"
-            group.connect(
-                mesh_name,
-                "{}.{}".format(subsystem_name, mesh_name),
-                src_indices=get_half_vortex_mesh_src_indices(surface),
-            )
+def add_vlm_mtx_rhs_from_mesh(group, subsystem_name, surfaces, promotes_inputs):
+    """
+    Add a VLMMtxRHSFromMesh component to a group and connect it to the promoted vortex meshes of the group.
+
+    Parameters
+    ----------
+    group : om.Group
+        The group to add the component to. The vortex meshes output by VortexMesh must be promoted to this group.
+    subsystem_name : str
+        Name of the component.
+    surfaces : list of dict
+        Surface dictionaries.
+    promotes_inputs : list of str
+        Inputs to promote, other than the vortex meshes.
+    """
+    _add_vortex_mesh_component(group, subsystem_name, VLMMtxRHSFromMesh(surfaces=surfaces), surfaces, promotes_inputs)
+
+
+def add_eval_velocities_from_mesh(group, subsystem_name, surfaces, promotes_inputs):
+    """
+    Add an EvalVelocitiesFromMesh component to a group and connect it to the promoted vortex meshes of the group.
+
+    Parameters
+    ----------
+    group : om.Group
+        The group to add the component to. The vortex meshes output by VortexMesh must be promoted to this group.
+    subsystem_name : str
+        Name of the component.
+    surfaces : list of dict
+        Surface dictionaries.
+    promotes_inputs : list of str
+        Inputs to promote, other than the vortex meshes.
+    """
+    component = EvalVelocitiesFromMesh(surfaces=surfaces)
+    _add_vortex_mesh_component(group, subsystem_name, component, surfaces, promotes_inputs)
