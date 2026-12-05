@@ -1,13 +1,13 @@
 import unittest
 import numpy as np
+from hypothesis import given, settings, strategies as st
 from openaerostruct.structures.section_properties_wingbox import SectionPropertiesWingbox
-from openaerostruct.utils.testing import run_test, get_default_surfaces
+from openaerostruct.utils.testing import check_partials_at_inputs, run_test, get_default_surfaces
 from openmdao.utils.assert_utils import assert_near_equal
 import openmdao.api as om
 
 
 class Test(unittest.TestCase):
-    @unittest.skip("Analytic derivatives not added yet.")
     def test(self):
         """
         This is for checking the partials.
@@ -853,6 +853,39 @@ class Test(unittest.TestCase):
         assert_near_equal(prob["hbottom"], np.array([0.50366564, -0.19185349, 0.73525459]), 1e-6)
         assert_near_equal(prob["hfront"], np.array([0.13442747, -0.78514756, -0.3919784]), 1e-6)
         assert_near_equal(prob["hrear"], np.array([0.12219305, -0.71214916, -0.35484131]), 1e-6)
+
+    @settings(max_examples=20, deadline=None)
+    @given(seed=st.integers(min_value=0, max_value=2**32 - 1), num_y=st.integers(min_value=2, max_value=8))
+    def test_partials_match_cs(self, seed, num_y):
+        """
+        Given a wingbox airfoil and random, realistic chords, twists, spar and skin thicknesses and thickness-to-chord
+        ratios,
+        when the partials of SectionPropertiesWingbox are checked against complex-step,
+        then the analytic partials of all section properties with respect to all inputs match.
+        """
+        rng = np.random.default_rng(seed)
+        surface = get_default_surfaces()[0]
+        surface["mesh"] = np.zeros((2, num_y, 3))
+        # A cambered wingbox airfoil section between 10% and 60% chord
+        x = np.linspace(0.1, 0.6, 21)
+        thickness = 0.06 * np.sin(np.pi * x / 0.8)
+        camber = 0.01 * np.sin(np.pi * (x - 0.1) / 0.5)
+        surface["data_x_upper"] = x
+        surface["data_x_lower"] = x
+        surface["data_y_upper"] = camber + thickness
+        surface["data_y_lower"] = camber - thickness
+        surface["original_wingbox_airfoil_t_over_c"] = 0.12
+
+        num_elems = num_y - 1
+        input_values = {
+            "streamwise_chords": rng.uniform(1.0, 6.0, size=num_elems),
+            "fem_chords": rng.uniform(1.0, 6.0, size=num_elems),
+            "fem_twists": rng.uniform(-0.15, 0.15, size=num_elems),
+            "spar_thickness": rng.uniform(0.003, 0.03, size=num_elems),
+            "skin_thickness": rng.uniform(0.003, 0.03, size=num_elems),
+            "t_over_c": rng.uniform(0.08, 0.16, size=num_elems),
+        }
+        check_partials_at_inputs(SectionPropertiesWingbox(surface=surface), input_values, atol=1e-10, rtol=1e-8)
 
 
 if __name__ == "__main__":
