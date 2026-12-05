@@ -1,7 +1,15 @@
 import numpy as np
 
 import openmdao.api as om
+from openaerostruct.structures.utils import (
+    compute_point_load_partials,
+    compute_point_loads,
+    get_point_load_sparsity,
+)
 from openaerostruct.utils.constants import grav_constant
+
+# Point mass weights act in the -z direction
+WEIGHT_DIRECTION = np.array([0.0, 0.0, -1.0])
 
 
 class ComputePointMassLoads(om.ExplicitComponent):
@@ -49,45 +57,55 @@ class ComputePointMassLoads(om.ExplicitComponent):
             "loads_from_point_masses", val=np.zeros((self.ny, 6)), units="N"
         )  # WARNING!!! UNITS ARE A MIXTURE OF N & N*m
 
-        self.set_check_partial_options(wrt="*", method="fd")
-        self.declare_partials("*", "*", method="cs")
+        sparsity = get_point_load_sparsity(self.ny, self.n_point_masses, WEIGHT_DIRECTION)
+        self.sparsity = sparsity
+
+        # The nodal weightings only depend on the y coordinates of the nodes and the point masses
+        weighting_rows, weighting_cols = np.nonzero(sparsity["weightings_nodes_y"].reshape(-1, self.ny))
+        self.declare_partials("nodal_weightings", "nodes", rows=weighting_rows, cols=3 * weighting_cols + 1)
+        point_index, node_index = np.nonzero(sparsity["weightings_locations_y"])
+        self.declare_partials(
+            "nodal_weightings",
+            "point_mass_locations",
+            rows=point_index * self.ny + node_index,
+            cols=3 * point_index + 1,
+        )
+
+        loads_name = "loads_from_point_masses"
+        rows, cols = np.nonzero(sparsity["loads_nodes"].reshape(6 * self.ny, 3 * self.ny))
+        self.declare_partials(loads_name, "nodes", rows=rows, cols=cols)
+        rows, cols = np.nonzero(sparsity["loads_locations"].reshape(6 * self.ny, 3 * self.n_point_masses))
+        self.declare_partials(loads_name, "point_mass_locations", rows=rows, cols=cols)
+        rows, cols = np.nonzero(sparsity["loads_magnitudes"].reshape(6 * self.ny, self.n_point_masses))
+        self.declare_partials(loads_name, "point_masses", rows=rows, cols=cols)
+        rows = np.nonzero(np.any(sparsity["loads_magnitudes"], axis=2).flatten())[0]
+        self.declare_partials(loads_name, "load_factor", rows=rows, cols=np.zeros_like(rows))
 
     def compute(self, inputs, outputs):
-        nodes = inputs["nodes"]
-        nodal_weightings = outputs["nodal_weightings"]
-        loads_from_point_masses = outputs["loads_from_point_masses"]
-        loads_from_point_masses[:] = 0.0
+        # The perceived weight of each point mass, in N
+        weights = grav_constant * inputs["load_factor"][0] * inputs["point_masses"]
+        nodal_weightings, loads = compute_point_loads(
+            inputs["nodes"], inputs["point_mass_locations"], weights, WEIGHT_DIRECTION
+        )
+        outputs["nodal_weightings"] = nodal_weightings
+        outputs["loads_from_point_masses"] = loads
 
-        # Loop through each point mass location, incrementing idx
-        for idx, point_mass_location in enumerate(inputs["point_mass_locations"]):
-            # Get the vector between the nodes and the point mass location
-            xyz_dist = point_mass_location - nodes
+    def compute_partials(self, inputs, partials):
+        sparsity = self.sparsity
+        point_masses = inputs["point_masses"]
+        load_factor = inputs["load_factor"][0]
+        weights = grav_constant * load_factor * point_masses
+        derivs = compute_point_load_partials(inputs["nodes"], inputs["point_mass_locations"], weights, WEIGHT_DIRECTION)
 
-            # The y-distance between the nodes and the point mass location
-            span_dist = xyz_dist[:, 1]
+        partials["nodal_weightings", "nodes"] = derivs["weightings_nodes_y"].flatten()
+        partials["nodal_weightings", "point_mass_locations"] = derivs["weightings_locations_y"].flatten()
 
-            # Compute the normalized inverse distance weightings for all of the
-            # nodes. These weightings determine the amount of the force and
-            # moment that each of the nodes receive.
-            # nodal_weightings are scalars for each node.
-            dist10 = span_dist**10  # TODO: investigate effect of power here
-            inv_dist10 = 1 / (dist10 + 1e-10)
-            nodal_weightings[idx, :] = inv_dist10 / np.sum(inv_dist10)
-
-            # Create an array with the inverse distance weighted vectors in the
-            # downward direction to account for gravity. Each node has a 3-vector
-            # in the downward direction whose magnitude is based on nodal_weightings.
-            directional_weightings = np.outer(nodal_weightings[idx, :], np.array([[0.0, 0.0, -1.0]]))
-
-            # Compute the perceived weight due to the point mass on each node in N
-            weight_forces = directional_weightings * grav_constant * inputs["load_factor"] * inputs["point_masses"][idx]
-
-            # Actually add the perceived weights to the load array
-            loads_from_point_masses[:, :3] += weight_forces
-
-            # Compute the moments based on the Euclidean distance vectors from
-            # the nodes to the point mass, crossed with the perceived weight
-            moments = np.cross(xyz_dist, weight_forces)
-
-            # Accumulate the moments to the load array
-            loads_from_point_masses[:, 3:] += moments
+        loads_name = "loads_from_point_masses"
+        partials[loads_name, "nodes"] = derivs["loads_nodes"][sparsity["loads_nodes"]]
+        partials[loads_name, "point_mass_locations"] = derivs["loads_locations"][sparsity["loads_locations"]]
+        dloads_dweights = derivs["loads_magnitudes"]
+        partials[loads_name, "point_masses"] = (grav_constant * load_factor * dloads_dweights)[
+            sparsity["loads_magnitudes"]
+        ]
+        dloads_dload_factor = dloads_dweights @ (grav_constant * point_masses)
+        partials[loads_name, "load_factor"] = dloads_dload_factor[np.any(sparsity["loads_magnitudes"], axis=2)]
