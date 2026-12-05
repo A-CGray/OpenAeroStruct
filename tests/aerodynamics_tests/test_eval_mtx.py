@@ -5,8 +5,14 @@ from hypothesis import given, settings, strategies as st
 import openmdao.api as om
 from openmdao.utils.assert_utils import assert_check_partials
 
-from openaerostruct.aerodynamics.eval_mtx import EvalVelMtx, EvalVelMtxFromMesh
+from openaerostruct.aerodynamics.eval_mtx import (
+    EvalVelMtx,
+    EvalVelMtxFromMesh,
+    add_eval_vel_mtx_from_mesh,
+    is_half_vortex_mesh_input,
+)
 from openaerostruct.aerodynamics.get_vectors import GetVectors
+from openaerostruct.aerodynamics.vortex_mesh import VortexMesh
 from openaerostruct.utils.testing import (
     check_partials_at_inputs,
     run_test,
@@ -59,12 +65,16 @@ def _get_surfaces(is_ground_effect, is_right_wing):
 
 def _get_mesh_inputs(surfaces, seed):
     """
-    Get random vortex meshes for each surface, and evaluation points shared by all of them.
+    Get random EvalVelMtxFromMesh vortex mesh inputs for each surface, and evaluation points shared by all of them.
+
+    For symmetric surfaces without ground effect, the vortex mesh input is only the real half of the vortex mesh.
     """
     rng = np.random.default_rng(seed)
     input_values = {}
     for surface in surfaces:
         lattice, input_values["test_name"] = _get_lattice_and_eval_points(surface, rng)
+        if is_half_vortex_mesh_input(surface):
+            lattice = lattice[:, : surface["mesh"].shape[1], :]
         input_values[f"{surface['name']}_vortex_mesh"] = lattice
     return input_values
 
@@ -200,22 +210,27 @@ class TestEvalVelMtxFromMesh(unittest.TestCase):
     )
     def test_matches_get_vectors_and_eval_vel_mtx(self, alpha, seed, is_ground_effect, is_right_wing):
         """
-        Given symmetric (left or right, with or without ground effect) and non-symmetric surfaces, random vortex meshes
-        and evaluation points, and an arbitrary angle of attack,
-        when the vel_mtx outputs are computed by EvalVelMtxFromMesh and by a GetVectors component followed by an
-        EvalVelMtx component,
+        Given symmetric (left or right, with or without ground effect) and non-symmetric surfaces with randomly
+        deformed meshes, random evaluation points, and an arbitrary angle of attack,
+        when the vel_mtx outputs are computed from the VortexMesh outputs by EvalVelMtxFromMesh (added with
+        add_eval_vel_mtx_from_mesh) and by a GetVectors component followed by an EvalVelMtx component,
         then the two agree.
         """
         surfaces = _get_surfaces(is_ground_effect, is_right_wing)
-        input_values = _get_mesh_inputs(surfaces, seed)
+        rng = np.random.default_rng(seed)
+        eval_points = rng.uniform(-3.0, 3.0, size=(NUM_EVAL_POINTS, 3))
+        eval_points[:, 2] = rng.uniform(0.5, 1.5, size=NUM_EVAL_POINTS)
+        def_meshes = {
+            surface["name"]: surface["mesh"] + 0.01 * rng.normal(size=surface["mesh"].shape) for surface in surfaces
+        }
 
         fused_prob = om.Problem()
-        fused_prob.model.add_subsystem(
-            "comp",
-            EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name"),
-            promotes=["*"],
-        )
         separate_prob = om.Problem()
+        for prob in [fused_prob, separate_prob]:
+            prob.model.add_subsystem("vortex_mesh", VortexMesh(surfaces=surfaces), promotes=["*"])
+        add_eval_vel_mtx_from_mesh(
+            fused_prob.model, "vel_mtx", surfaces, NUM_EVAL_POINTS, "test_name", promotes_inputs=["alpha", "test_name"]
+        )
         separate_prob.model.add_subsystem(
             "vectors",
             GetVectors(surfaces=surfaces, num_eval_points=NUM_EVAL_POINTS, eval_name="test_name"),
@@ -228,10 +243,15 @@ class TestEvalVelMtxFromMesh(unittest.TestCase):
         )
 
         for prob in [fused_prob, separate_prob]:
+            # VortexMesh (with ground effect) takes alpha in radians and the vel_mtx components take it in degrees
+            prob.model.set_input_defaults("alpha", val=alpha, units="deg")
             prob.setup()
-            prob.set_val("alpha", alpha)
-            for input_name, value in input_values.items():
-                prob.set_val(input_name, value)
+            prob.set_val("alpha", alpha, units="deg")
+            prob.set_val("test_name", eval_points)
+            if is_ground_effect:
+                prob.set_val("height_agl", 10.0)
+            for name, def_mesh in def_meshes.items():
+                prob.set_val(f"{name}_def_mesh", def_mesh)
             prob.run_model()
 
         for surface in surfaces:

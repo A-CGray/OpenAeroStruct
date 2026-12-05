@@ -1,6 +1,6 @@
 import openmdao.api as om
 from openaerostruct.aerodynamics.collocation_points import CollocationPoints
-from openaerostruct.aerodynamics.eval_mtx import EvalVelMtxFromMesh
+from openaerostruct.aerodynamics.eval_mtx import add_eval_vel_mtx_from_mesh
 from openaerostruct.aerodynamics.convert_velocity import ConvertVelocity
 from openaerostruct.aerodynamics.mtx_rhs import VLMMtxRHSComp
 from openaerostruct.aerodynamics.solve_matrix import SolveMatrix
@@ -49,11 +49,8 @@ class VLMStates(om.Group):
         self.add_subsystem("vortex_mesh", VortexMesh(surfaces=surfaces), promotes_inputs=["*"], promotes_outputs=["*"])
 
         # Construct matrix based on rings, not horseshoes, from the vectors from the mesh points to the collocation points
-        self.add_subsystem(
-            "mtx_assy",
-            EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=num_collocation_points, eval_name="coll_pts"),
-            promotes_inputs=["*"],
-            promotes_outputs=["*"],
+        add_eval_vel_mtx_from_mesh(
+            self, "mtx_assy", surfaces, num_collocation_points, "coll_pts", promotes_inputs=["alpha", "coll_pts"]
         )
 
         # Convert freestream velocity to array of velocities
@@ -89,11 +86,8 @@ class VLMStates(om.Group):
         )
 
         # Set up force mtx from the vectors from the mesh points to the force points
-        self.add_subsystem(
-            "mtx_assy_forces",
-            EvalVelMtxFromMesh(surfaces=surfaces, num_eval_points=num_force_points, eval_name="force_pts"),
-            promotes_inputs=["*"],
-            promotes_outputs=["*"],
+        add_eval_vel_mtx_from_mesh(
+            self, "mtx_assy_forces", surfaces, num_force_points, "force_pts", promotes_inputs=["alpha", "force_pts"]
         )
 
         # Multiply by horseshoe circs to get velocities
