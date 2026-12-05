@@ -2,7 +2,13 @@ import numpy as np
 
 import openmdao.api as om
 
-from openaerostruct.structures.utils import norm, unit, compute_lamina_transformation_matrix
+from openaerostruct.structures.utils import compute_lamina_transformation_matrix
+from openaerostruct.structures.wingbox_strains import (
+    SECTION_INPUT_NAMES,
+    compute_critical_point_strains,
+    declare_wingbox_stress_partials,
+    set_wingbox_stress_partials,
+)
 
 
 class TsaiWuWingbox(om.ExplicitComponent):
@@ -90,30 +96,7 @@ class TsaiWuWingbox(om.ExplicitComponent):
         if self.sigma_12max <= 0:
             raise ValueError("Composite material strength: sigma_12max must be positive")
 
-        self.declare_partials("*", "*", method="cs")
-
-    def compute(self, inputs, outputs):
-        disp = inputs["disp"]
-        nodes = inputs["nodes"]
-        A_enc = inputs["A_enc"]
-        Qz = inputs["Qz"]
-        J = inputs["J"]
-        htop = inputs["htop"]
-        hbottom = inputs["hbottom"]
-        hfront = inputs["hfront"]
-        hrear = inputs["hrear"]
-        spar_thickness = inputs["spar_thickness"]
-        tsaiwu_sr = outputs["tsaiwu_sr"]
-
-        # Only use complex type for these arrays if we're using cs to check derivs
-        dtype = type(disp[0, 0])
-        T = np.zeros((3, 3), dtype=dtype)
-        x_gl = np.array([1, 0, 0], dtype=dtype)
-
-        E = self.E
-        G = self.G
-
-        # Define ply stiffness matrix, will use this later to compute ply stress from strain
+        # Define ply stiffness matrix, used to compute ply stress from strain
         Q = np.zeros((3, 3))
         Q[0, 0] = self.E1 / (1 - self.nu12 * self.nu21)
         Q[0, 1] = self.nu12 * self.E2 / (1 - self.nu12 * self.nu21)
@@ -121,134 +104,69 @@ class TsaiWuWingbox(om.ExplicitComponent):
         Q[1, 1] = self.E2 / (1 - self.nu12 * self.nu21)
         Q[2, 2] = self.G12
 
-        num_elems = self.ny - 1
-        for ielem in range(num_elems):
-            P0 = nodes[ielem, :]
-            P1 = nodes[ielem + 1, :]
-            L = norm(P1 - P0)
+        # Linear map from the laminate strains [epsilon_x, epsilon_y, gamma_xy] to the stresses in each ply's frame. We
+        # need to use the inverse transpose of the transformation matrix to convert strains because we are using the
+        # engineering shear strain (gamma_xy = 2*epsilon_xy). The laminate strain epsilon_y is always zero, so only the
+        # columns for epsilon_x and gamma_xy are kept, giving shape (num_plies, 3, 2).
+        strain_to_ply_stress = np.array(
+            [Q @ np.linalg.inv(compute_lamina_transformation_matrix(-angle)).T for angle in self.ply_angles]
+        )
+        self.strain_to_ply_stress = strain_to_ply_stress[:, :, [0, 2]]
 
-            # Element local frame: x runs along the element from node 0 to node 1. OAS meshes are ordered by
-            # increasing global y, so for a wing without much dihedral, local y points down and local z points
-            # forward (global x points aft).
-            x_loc = unit(P1 - P0)
-            y_loc = unit(np.cross(x_loc, x_gl))
-            z_loc = unit(np.cross(x_loc, y_loc))
+        # Coefficients of the Tsai-Wu criterion
+        self.F1 = 1 / self.sigma_t1 - 1 / self.sigma_c1
+        self.F11 = 1 / (self.sigma_t1 * self.sigma_c1)
+        self.F2 = 1 / self.sigma_t2 - 1 / self.sigma_c2
+        self.F22 = 1 / (self.sigma_t2 * self.sigma_c2)
+        self.F66 = 1 / (self.sigma_12max**2)
 
-            T[0, :] = x_loc
-            T[1, :] = y_loc
-            T[2, :] = z_loc
+        declare_wingbox_stress_partials(self, "tsaiwu_sr", self.ny - 1, outputs_per_point=self.num_plies)
 
-            u0x, u0y, u0z = T.dot(disp[ielem, :3])
-            r0x, r0y, r0z = T.dot(disp[ielem, 3:])
-            u1x, u1y, u1z = T.dot(disp[ielem + 1, :3])
-            r1x, r1y, r1z = T.dot(disp[ielem + 1, 3:])
+    def _compute_ply_stresses(self, inputs, do_partials):
+        """
+        Compute the stresses in each ply's frame at the 4 critical points of each element, shape
+        (ny - 1, 4, num_plies, 3).
+        """
+        section = {name: inputs[name] for name in SECTION_INPUT_NAMES}
+        strains, dstrains_dgeom, dstrains_dsection = compute_critical_point_strains(
+            inputs["nodes"], inputs["disp"], section, self.E, self.G, do_partials
+        )
+        ply_stresses = np.einsum("pij,nkj->nkpi", self.strain_to_ply_stress, strains)
+        return ply_stresses, dstrains_dgeom, dstrains_dsection
 
-            # ==========================================================================================================
-            # Derivatives of the element's displacement field
-            # ==========================================================================================================
-            # Axial displacement and twist vary linearly along the element, so their derivatives are constant.
-            du_dx = (u1x - u0x) / L
-            dthetax_dx = (r1x - r0x) / L
+    def _compute_tsaiwu_terms(self, ply_stresses):
+        """
+        Compute the linear and quadratic terms of the Tsai-Wu criterion, a and b, so that the strength ratio is the
+        positive root of b * SR^2 + a * SR = 1, which is SR = 0.5 * (a + sqrt(a^2 + 4 b)) in its reciprocal form.
+        """
+        sigma_1 = ply_stresses[..., 0]
+        sigma_2 = ply_stresses[..., 1]
+        sigma_12 = ply_stresses[..., 2]
+        a = self.F1 * sigma_1 + self.F2 * sigma_2
+        b = self.F11 * sigma_1**2 + self.F22 * sigma_2**2 + self.F66 * sigma_12**2
+        return a, b
 
-            # The transverse displacements v (local y) and w (local z) are cubic Hermite polynomials along the
-            # element. They are interpolated from the nodal displacements and slopes, where the slopes come from the
-            # nodal rotations as dv/dx = theta_z and dw/dx = -theta_y (right-handed rotations). These are the same
-            # shape functions that the element stiffness matrix in LocalStiff is built from.
-            # The curvatures are evaluated at node 1 (x = L), which is where the bending strains are computed.
-            d2v_dx2 = (6 * u0y + 2 * r0z * L - 6 * u1y + 4 * r1z * L) / L**2
-            d2w_dx2 = (6 * u0z - 2 * r0y * L - 6 * u1z - 4 * r1y * L) / L**2
-            # The third derivative of a cubic is constant along the element.
-            d3v_dx3 = (12 * u0y + 6 * r0z * L - 12 * u1y + 6 * r1z * L) / L**3
+    def compute(self, inputs, outputs):
+        ply_stresses, _, _ = self._compute_ply_stresses(inputs, do_partials=False)
+        a, b = self._compute_tsaiwu_terms(ply_stresses)
+        strength_ratios = 0.5 * (a + np.sqrt(a**2 + 4 * b))
+        outputs["tsaiwu_sr"] = strength_ratios.reshape(self.ny - 1, 4 * self.num_plies)
 
-            # ==========================================================================================================
-            # Laminate strains, positive is tensile
-            # ==========================================================================================================
-            axial_strain = du_dx
+    def compute_partials(self, inputs, partials):
+        ply_stresses, dstrains_dgeom, dstrains_dsection = self._compute_ply_stresses(inputs, do_partials=True)
+        a, b = self._compute_tsaiwu_terms(ply_stresses)
+        root = np.sqrt(a**2 + 4 * b)
 
-            # Engineering shear strain (gamma_xy = 2 * epsilon_xy) due to torsion. This is the Bredt shear stress
-            # tau = T / (2 t A_enc), with torque T = G * J * dthetax/dx and t the spar thickness, divided by G.
-            # A positive value is a shear flow circulating in the +theta_x direction, which points along -y in the
-            # front spar and +y in the rear spar.
-            torsion_shear_strain = J[ielem] * dthetax_dx / (2 * spar_thickness[ielem] * A_enc[ielem])
+        # dSR = 0.5 * (da + (a da + 2 db) / root). The root is only zero when all of the ply stresses are zero, where
+        # the strength ratio is not differentiable and the second term is dropped.
+        sigma_1 = ply_stresses[..., 0]
+        sigma_2 = ply_stresses[..., 1]
+        sigma_12 = ply_stresses[..., 2]
+        da_dstress = np.stack([self.F1 * np.ones_like(a), self.F2 * np.ones_like(a), np.zeros_like(a)], axis=-1)
+        db_dstress = np.stack([2 * self.F11 * sigma_1, 2 * self.F22 * sigma_2, 2 * self.F66 * sigma_12], axis=-1)
+        is_nonzero = root != 0.0
+        inv_root = np.where(is_nonzero, 1.0 / np.where(is_nonzero, root, 1.0), 0.0)[..., np.newaxis]
+        dsr_dstress = 0.5 * (da_dstress + (a[..., np.newaxis] * da_dstress + 2 * db_dstress) * inv_root)
 
-            # Bending strains due to vertical bending: epsilon = -y * d2v/dx2. The top skin is at y = -htop and the
-            # bottom skin at y = +hbottom, because local y points down.
-            top_bending_strain = d2v_dx2 * htop[ielem]
-            bottom_bending_strain = -d2v_dx2 * hbottom[ielem]
-
-            # Bending strains due to in-plane (fore-aft) bending, epsilon = +/- d2w/dx2 * h
-            front_bending_strain = d2w_dx2 * hfront[ielem]
-            rear_bending_strain = -d2w_dx2 * hrear[ielem]
-
-            # Engineering shear strain in the spars due to the vertical shear force, gamma = tau / G.
-            # The vertical shear force on the section is V_y = -E * Iz * d3v/dx3 (Euler-Bernoulli beam), and the
-            # shear stress at the neutral axis is tau = V_y * Qz / (Iz * b), where the cut through the neutral axis
-            # passes through both spars so the width is b = 2 * spar_thickness. Iz cancels out, leaving the
-            # expression below. This is the y component, so positive points along +y in both spars.
-            vertical_shear_strain = -E / G * d3v_dx3 * Qz[ielem] / (2 * spar_thickness[ielem])
-
-            # The strain combinations for the 4 critical points (see Fig. 4 of Chauhan 2019 OAS wingbox paper)
-            # Define the epsilon_elem array for [epsion_x, epsion_y, gamma_tau] for each critical point
-            epsilon_elem = np.zeros((4, 3), dtype=dtype)
-
-            # Critical point 0: top skin & rear spar
-            epsilon_elem[0, 0] = top_bending_strain + rear_bending_strain + axial_strain
-            epsilon_elem[0, 1] = 0
-            epsilon_elem[0, 2] = torsion_shear_strain
-
-            # Critical point 1: bottom skin & front spar
-            epsilon_elem[1, 0] = bottom_bending_strain + front_bending_strain + axial_strain
-            epsilon_elem[1, 1] = 0
-            epsilon_elem[1, 2] = torsion_shear_strain
-
-            # Critical point 2: front spar
-            epsilon_elem[2, 0] = front_bending_strain + axial_strain
-            epsilon_elem[2, 1] = 0
-            epsilon_elem[2, 2] = torsion_shear_strain - vertical_shear_strain
-
-            # Critical point 3: rear spar
-            epsilon_elem[3, 0] = rear_bending_strain + axial_strain
-            epsilon_elem[3, 1] = 0
-            epsilon_elem[3, 2] = torsion_shear_strain + vertical_shear_strain
-
-            # Define the array for ply-orientation angles:
-            ply_angles = self.ply_angles
-            num_plies = len(ply_angles)
-
-            # Convert strain from the laminate frame to ply local frame for each ply
-            epsilon_elem_ply = np.zeros((4, num_plies, 3), dtype=dtype)
-            sigma_elem_ply = np.zeros((4, num_plies, 3), dtype=dtype)
-            for point_num in range(4):
-                for ply_num in range(num_plies):
-                    lam_transorm_mat = compute_lamina_transformation_matrix(-ply_angles[ply_num])
-                    # We need to use the inverse transpose of the transformation matrix to convert strains because we
-                    # are using the engineering shear strain (gamma_xy = 2*epsilon_xy)
-                    epsilon_elem_ply[point_num, ply_num, :] = (
-                        np.linalg.inv(lam_transorm_mat).T @ epsilon_elem[point_num, :]
-                    )
-
-            # ==============================================================================
-            #  Stress and strength ratio
-            # ==============================================================================
-            # Compute stresses of each ply using strain-stress relations
-            for point_num in range(4):
-                for ply_num in range(num_plies):
-                    sigma_elem_ply[point_num, ply_num, :] = Q @ epsilon_elem_ply[point_num, ply_num, :]
-
-            # Define the constants for the Tsai-Wu Strength Ratios
-            F1 = 1 / self.sigma_t1 - 1 / self.sigma_c1
-            F11 = 1 / (self.sigma_t1 * self.sigma_c1)
-            F2 = 1 / self.sigma_t2 - 1 / self.sigma_c2
-            F22 = 1 / (self.sigma_t2 * self.sigma_c2)
-            F66 = 1 / (self.sigma_12max**2)
-
-            # Find the Tsai-Wu Strength Ratios for each ply in each element and storing them in the tsaiwu_sr array
-            for point_num in range(4):
-                for ply_num in range(num_plies):
-                    a = F1 * sigma_elem_ply[point_num, ply_num, 0] + F2 * sigma_elem_ply[point_num, ply_num, 1]
-                    b = (
-                        F11 * sigma_elem_ply[point_num, ply_num, 0] ** 2
-                        + F22 * sigma_elem_ply[point_num, ply_num, 1] ** 2
-                        + F66 * sigma_elem_ply[point_num, ply_num, 2] ** 2
-                    )
-                    tsaiwu_sr[ielem, point_num * num_plies + ply_num] = 0.5 * (a + np.sqrt(a**2 + 4 * b))
+        doutputs_dstrains = np.einsum("nkpi,pic->nkpc", dsr_dstress, self.strain_to_ply_stress)
+        set_wingbox_stress_partials(partials, "tsaiwu_sr", doutputs_dstrains, dstrains_dgeom, dstrains_dsection)
