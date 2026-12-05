@@ -79,9 +79,12 @@ def _compute_finite_vortex_terms(r1, n1, r2, n2):
     return cross, f, den, is_valid
 
 
-def _compute_finite_vortex(r1, n1, r2, n2):
+def _compute_finite_vortex(r1, n1, inv_n1, r2, n2, inv_n2):
     """
     Compute the velocity induced at the evaluation points by unit-strength finite vortex filaments.
+
+    This is the same calculation as _compute_finite_vortex_terms, written with in-place operations to limit the number
+    of temporary arrays, because it dominates the cost of the VLM analysis.
 
     Parameters
     ----------
@@ -89,14 +92,36 @@ def _compute_finite_vortex(r1, n1, r2, n2):
         Components of the vectors from the start and end of the filaments to the evaluation points.
     n1, n2 : numpy array
         Norms of r1 and r2.
+    inv_n1, inv_n2 : numpy array
+        Reciprocals of the norms of r1 and r2.
 
     Returns
     -------
     tuple of numpy array
         Components of the induced velocities.
     """
-    cross, f, _, _ = _compute_finite_vortex_terms(r1, n1, r2, n2)
-    return (f * cross[0], f * cross[1], f * cross[2])
+    den = n1 * n2
+    tmp = np.empty_like(den)
+    for ii in range(3):
+        den += np.multiply(r1[ii], r2[ii], out=tmp)
+
+    # f = (1/|r1| + 1/|r2|) / (|r1||r2| + r1.r2) / (4 pi), set to zero where the denominator is close to zero
+    f = inv_n1 + inv_n2
+    is_invalid = np.abs(den) <= tol
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f /= den
+    f[is_invalid] = 0.0
+    f *= 1.0 / FOUR_PI
+
+    vel = []
+    for ii in range(3):
+        jj = (ii + 1) % 3
+        kk = (ii + 2) % 3
+        vel_comp = r1[jj] * r2[kk]
+        vel_comp -= np.multiply(r1[kk], r2[jj], out=tmp)
+        vel_comp *= f
+        vel.append(vel_comp)
+    return tuple(vel)
 
 
 def _compute_finite_vortex_jacobians(r1, n1, r2, n2):
@@ -313,18 +338,23 @@ def _compute_ring_velocities(r, u):
         Components of the velocity induced by each ring.
     """
     n = _compute_norm(r)
+    inv_n = 1.0 / n
 
     span_vel = _compute_finite_vortex(
         _slice_components(r, (slice(None), slice(None, -1), slice(1, None))),
         n[:, :-1, 1:],
+        inv_n[:, :-1, 1:],
         _slice_components(r, (slice(None), slice(None, -1), slice(None, -1))),
         n[:, :-1, :-1],
+        inv_n[:, :-1, :-1],
     )
     chord_vel = _compute_finite_vortex(
         _slice_components(r, (slice(None), slice(None, -1))),
         n[:, :-1],
+        inv_n[:, :-1],
         _slice_components(r, (slice(None), slice(1, None))),
         n[:, 1:],
+        inv_n[:, 1:],
     )
     trailing_vel = _compute_semi_infinite_vortex(u, _slice_components(r, (slice(None), -1)), n[:, -1])
 
